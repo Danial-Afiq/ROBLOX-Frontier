@@ -1,0 +1,22 @@
+{
+  "formatVersion": 1,
+  "mapId": "world",
+  "sourceWidth": 1774,
+  "sourceHeight": 887,
+  "width": 1772,
+  "height": 884,
+  "croppedRight": 2,
+  "croppedBottom": 3,
+  "sourceImageSha256": "99b3832a97672ab1503945ab619ace0fc2d82826d8ad59d77b1c7239712a1c36",
+  "landTiles": 505557,
+  "waterTiles": 1060891,
+  "impassableTiles": 0,
+  "landComponentCount": 160,
+  "terrainTypeCounts": {
+    "water": 1060891,
+    "plains": 344811,
+    "highland": 52251,
+    "mountain": 108495,
+    "impassable": 0
+  }
+}

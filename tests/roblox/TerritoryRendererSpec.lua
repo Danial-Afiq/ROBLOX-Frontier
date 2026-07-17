@@ -1,0 +1,161 @@
+local Spec = {}
+
+function Spec.Run()
+	local Renderer = require(game.StarterPlayer.StarterPlayerScripts.TerritoryRenderer)
+	local width, height = 1772, 10
+	local container = Instance.new("Frame")
+	container.Name = "RendererSpecContainer"
+	container.Size = UDim2.fromOffset(width, height)
+
+	local renderer, createError = Renderer.new({
+		MapContainer = container,
+		Width = width,
+		Height = height,
+		Color = Color3.fromRGB(230, 70, 90),
+		Alpha = 165,
+	})
+	assert(renderer ~= nil, createError)
+
+	local requestedCoordinates = {
+		Vector2.new(0, 0),
+		Vector2.new(3, 0),
+		Vector2.new(12, 2),
+		Vector2.new(885, 4),
+		Vector2.new(886, 4),
+		Vector2.new(1000, 7),
+		Vector2.new(1771, 9),
+	}
+	local expected = {}
+	local indices = {}
+	for _, coordinate in requestedCoordinates do
+		local index = coordinate.Y * width + coordinate.X
+		expected[index] = true
+		table.insert(indices, index)
+	end
+
+	renderer:QueueOwned(indices)
+	renderer:FlushForTesting()
+	assert(renderer:GetTileCount() == 2, "world-width renderer must use two tiles")
+
+	local painted = {}
+	for _, tile in renderer._tiles do
+		local pixels = tile.editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(tile.width, tile.height))
+		for localY = 0, tile.height - 1 do
+			for localX = 0, tile.width - 1 do
+				local localIndex = localY * tile.width + localX
+				if buffer.readu8(pixels, localIndex * 4 + 3) > 0 then
+					local globalX = tile.originX + localX
+					local globalY = tile.originY + localY
+					painted[globalY * width + globalX] = true
+				end
+			end
+		end
+	end
+
+	local paintedCount = 0
+	for index in painted do
+		paintedCount += 1
+		assert(expected[index], "renderer painted an unrequested cell")
+	end
+	assert(paintedCount == #indices, "renderer must paint exactly the requested sparse cells")
+	for index in expected do assert(painted[index], "renderer omitted a requested cell") end
+
+	local overlay = container.TerritoryOverlay
+	assert(overlay.Tile001.ResampleMode == Enum.ResamplerMode.Pixelated)
+	assert(overlay.Tile002.ResampleMode == Enum.ResamplerMode.Pixelated)
+	assert(overlay.Tile001.Size == UDim2.fromScale(0.5, 1))
+	assert(overlay.Tile002.Position == UDim2.fromScale(0.5, 0))
+	assert(overlay.Tile002.Size == UDim2.fromScale(0.5, 1))
+
+	renderer:Destroy()
+	container:Destroy()
+
+	local Simulation = require(game.StarterPlayer.StarterPlayerScripts.TerritorySimulation)
+	local simulationWidth, simulationHeight = 41, 41
+	local simulation = Simulation.new({
+		Width = simulationWidth,
+		Height = simulationHeight,
+		SpawnX = 20,
+		SpawnY = 20,
+		Seed = 9876,
+		EnableDiagnostics = true,
+		GetTerrainType = function() return 1 end,
+		GetLandComponentId = function() return 1 end,
+	})
+	simulation:ClaimSpawn()
+	simulation:StartOrReinforceAttack(0, 0)
+	for _ = 1, 5 do simulation:Step() end
+	local diagnostics = simulation:GetDiagnostics()
+
+	local simulationContainer = Instance.new("Frame")
+	local simulationRenderer, simulationRendererError = Renderer.new({
+		MapContainer = simulationContainer,
+		Width = simulationWidth,
+		Height = simulationHeight,
+		Color = Color3.fromRGB(40, 180, 220),
+		Alpha = 165,
+		BorderColor = Color3.fromRGB(12, 54, 66),
+		BorderAlpha = 225,
+	})
+	assert(simulationRenderer ~= nil, simulationRendererError)
+	simulationRenderer:QueueOwned(diagnostics.claimedIndices, function(x, y)
+		return simulation:GetState(x, y) == 2
+	end)
+	simulationRenderer:FlushForTesting()
+	local simulationTile = simulationRenderer._tiles[1]
+	local simulationPixels = simulationTile.editableImage:ReadPixelsBuffer(
+		Vector2.zero,
+		Vector2.new(simulationWidth, simulationHeight)
+	)
+	local simulationPainted = 0
+	for index = 0, simulationWidth * simulationHeight - 1 do
+		local isPainted = buffer.readu8(simulationPixels, index * 4 + 3) > 0
+		local x, y = index % simulationWidth, math.floor(index / simulationWidth)
+		local isOwned = simulation:GetState(x, y) == 2
+		assert(isPainted == isOwned, "renderer pixels must exactly match simulation ownership")
+		if isPainted then
+			simulationPainted += 1
+			local isBorder = x == 0 or y == 0 or x + 1 == simulationWidth or y + 1 == simulationHeight
+			if not isBorder then
+				isBorder = simulation:GetState(x - 1, y) ~= 2
+					or simulation:GetState(x + 1, y) ~= 2
+					or simulation:GetState(x, y - 1) ~= 2
+					or simulation:GetState(x, y + 1) ~= 2
+			end
+			assert(buffer.readu8(simulationPixels, index * 4) == (if isBorder then 12 else 40), "border color must match ownership edge")
+			assert(buffer.readu8(simulationPixels, index * 4 + 3) == (if isBorder then 225 else 165), "border alpha must match ownership edge")
+		end
+	end
+	assert(simulationPainted == simulation:GetOwnedCount())
+	simulationRenderer:Destroy()
+	simulationContainer:Destroy()
+
+	local transitionContainer = Instance.new("Frame")
+	local transitionRenderer = assert(Renderer.new({
+		MapContainer = transitionContainer,
+		Width = 3,
+		Height = 3,
+		Color = Color3.fromRGB(200, 100, 50),
+		Alpha = 165,
+		BorderColor = Color3.fromRGB(60, 30, 15),
+		BorderAlpha = 225,
+	}))
+	local owned = { [4] = true }
+	local function isOwnedAt(x, y) return owned[y * 3 + x] == true end
+	transitionRenderer:QueueOwned({ 4 }, isOwnedAt)
+	transitionRenderer:FlushForTesting()
+	local transitionTile = transitionRenderer._tiles[1]
+	local firstPixels = transitionTile.editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 3))
+	assert(buffer.readu8(firstPixels, 4 * 4) == 60, "isolated territory cell must use border color")
+	for _, index in { 1, 3, 5, 7 } do owned[index] = true end
+	transitionRenderer:QueueOwned({ 1, 3, 5, 7 }, isOwnedAt)
+	transitionRenderer:FlushForTesting()
+	local secondPixels = transitionTile.editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 3))
+	assert(buffer.readu8(secondPixels, 4 * 4) == 200, "former border cell must return to fill color")
+	transitionRenderer:Destroy()
+	transitionContainer:Destroy()
+	print("Milestone 3 TerritoryRenderer specs passed")
+	return true
+end
+
+return Spec
