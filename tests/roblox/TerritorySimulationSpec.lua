@@ -80,7 +80,39 @@ end
 
 function Spec.Run()
 	local TerritorySimulation = require(game.StarterPlayer.StarterPlayerScripts.TerritorySimulation)
+	local TerritoryWorld = require(game.StarterPlayer.StarterPlayerScripts.TerritoryWorld)
 	local base = TerritorySimulation.PrototypeConfig
+
+	do
+		local width, height = 31, 15
+		local terrain = filled(width, height, 1)
+		local components = filled(width, height, 1)
+		local world = TerritoryWorld.new(width, height)
+		local function makeShared(ownerId, spawnX)
+			local config = makeConfig(width, height, terrain, components, spawnX, 7, base)
+			config.CanClaimCell = function(x, y) return world:IsNeutral(x, y) end
+			config.ClaimCell = function(x, y) return world:TryClaim(ownerId, x, y) end
+			return TerritorySimulation.new(config)
+		end
+		local left, right = makeShared(1, 6), makeShared(2, 24)
+		left:ClaimSpawn()
+		right:ClaimSpawn()
+		for _ = 1, 100 do
+			local targetLeft = left:GetNeutralFrontierCell()
+			if targetLeft and not left:IsAttackActive() then left:StartOrReinforceAttack(targetLeft.X, targetLeft.Y) end
+			local targetRight = right:GetNeutralFrontierCell()
+			if targetRight and not right:IsAttackActive() then right:StartOrReinforceAttack(targetRight.X, targetRight.Y) end
+			left:Step()
+			right:Step()
+		end
+		for y = 0, height - 1 do
+			for x = 0, width - 1 do
+				assert(not (left:GetState(x, y) == 2 and right:GetState(x, y) == 2), "shared owners must never overlap")
+			end
+		end
+		assertEqual(world:GetOwnedCount(1), left:GetOwnedCount(), "left shared count")
+		assertEqual(world:GetOwnedCount(2), right:GetOwnedCount(), "right shared count")
+	end
 
 	do
 		local simulation, spawnClaims, width, height = runScenario(TerritorySimulation, 1, base)
@@ -209,7 +241,7 @@ function Spec.Run()
 			local simulation = select(1, runScenario(TerritorySimulation, terrainType, speedConfig))
 			simulation:StartOrReinforceAttack(0, 0)
 			local total = 0
-			for _ = 1, 10 do total += #simulation:Step() end
+			for _ = 1, 60 do total += #simulation:Step() end
 			totals[terrainType] = total
 		end
 		assert(totals[1] > totals[2], "plains must claim faster than highland")
@@ -217,7 +249,7 @@ function Spec.Run()
 	end
 
 	do
-		assertEqual(base.ExpansionBudgetMultiplier, 0.65, "prototype expansion rate")
+		assert(math.abs(base.ExpansionBudgetMultiplier - 0.455) < 0.000001, "expansion rate must be reduced by exactly thirty percent")
 		local slow = select(1, runScenario(TerritorySimulation, 1, base))
 		local fastConfig = prototypeWith(base, { ExpansionBudgetMultiplier = 2 })
 		local fast = select(1, runScenario(TerritorySimulation, 1, fastConfig))
@@ -265,7 +297,7 @@ function Spec.Run()
 		simulation:StartOrReinforceAttack(0, 0)
 		simulation:Step()
 		assertEqual(simulation:GetActiveAttackTroops(), 0, "troop exhaustion must clamp to zero")
-		assertEqual(simulation:GetAvailableTroops(), 10, "fully consumed attack troops must not return beyond regeneration")
+		assert(simulation:GetAvailableTroops() > 0 and simulation:GetAvailableTroops() < 10, "fully consumed attack troops must not return beyond slower land-based regeneration")
 		assert(not simulation:IsAttackActive(), "exhausted attack must stop")
 	end
 
@@ -300,12 +332,16 @@ function Spec.Run()
 
 	do
 		local capacities = {}
+		local growthRates = {}
 		for _, radius in { 1, 4, 8 } do
 			local config = prototypeWith(base, { SpawnRadius = radius })
 			local simulation = select(1, runScenario(TerritorySimulation, 1, config))
 			table.insert(capacities, { owned = simulation:GetOwnedCount(), maximum = simulation:GetMaxTroops() })
+			simulation:Step()
+			table.insert(growthRates, simulation:GetTroopReplenishPerSecond())
 		end
 		assert(capacities[1].maximum < capacities[2].maximum and capacities[2].maximum < capacities[3].maximum, "capacity rises with land")
+		assert(growthRates[1] < growthRates[2] and growthRates[2] < growthRates[3], "population replenishment rises with owned land area")
 		local firstGain = (capacities[2].maximum - capacities[1].maximum) / (capacities[2].owned - capacities[1].owned)
 		local secondGain = (capacities[3].maximum - capacities[2].maximum) / (capacities[3].owned - capacities[2].owned)
 		assert(firstGain > secondGain, "capacity has diminishing per-cell returns")

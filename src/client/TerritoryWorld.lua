@@ -1,0 +1,59 @@
+local TerritoryWorld = {}
+TerritoryWorld.__index = TerritoryWorld
+
+local function isInteger(value: any): boolean
+	return type(value) == "number" and value == value and value % 1 == 0
+end
+
+function TerritoryWorld.new(width: number, height: number)
+	assert(isInteger(width) and width > 0, "Width must be a positive integer")
+	assert(isInteger(height) and height > 0, "Height must be a positive integer")
+
+	return setmetatable({
+		_width = width,
+		_height = height,
+		_owners = buffer.create(width * height),
+		_ownedCounts = {},
+	}, TerritoryWorld)
+end
+
+function TerritoryWorld:_inBounds(x: number, y: number): boolean
+	return isInteger(x) and isInteger(y) and x >= 0 and x < self._width and y >= 0 and y < self._height
+end
+
+function TerritoryWorld:_index(x: number, y: number): number
+	return y * self._width + x
+end
+
+function TerritoryWorld:GetOwnerId(x: number, y: number): number?
+	if not self:_inBounds(x, y) then return nil end
+	return buffer.readu8(self._owners, self:_index(x, y))
+end
+
+function TerritoryWorld:GetOwnerIdByIndex(index: number): number?
+	if not isInteger(index) or index < 0 or index >= self._width * self._height then return nil end
+	return buffer.readu8(self._owners, index)
+end
+
+function TerritoryWorld:IsNeutral(x: number, y: number): boolean
+	return self:GetOwnerId(x, y) == 0
+end
+
+function TerritoryWorld:TryClaim(ownerId: number, x: number, y: number): boolean
+	assert(isInteger(ownerId) and ownerId >= 1 and ownerId <= 255, "OwnerId must be an integer from 1 to 255")
+	if not self:_inBounds(x, y) then return false end
+	local index = self:_index(x, y)
+	if buffer.readu8(self._owners, index) ~= 0 then return false end
+	buffer.writeu8(self._owners, index, ownerId)
+	self._ownedCounts[ownerId] = (self._ownedCounts[ownerId] or 0) + 1
+	return true
+end
+
+function TerritoryWorld:GetOwnedCount(ownerId: number): number
+	return self._ownedCounts[ownerId] or 0
+end
+
+function TerritoryWorld:GetWidth(): number return self._width end
+function TerritoryWorld:GetHeight(): number return self._height end
+
+return table.freeze(TerritoryWorld)

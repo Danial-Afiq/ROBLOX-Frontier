@@ -1,17 +1,19 @@
 local TerritorySimulation = {}
 TerritorySimulation.__index = TerritorySimulation
 
+local GameConfig = require(script.Parent:WaitForChild("GameConfig"))
+
 TerritorySimulation.PrototypeConfig = table.freeze({
 	SpawnRadius = 4,
 	TickIntervalSeconds = 0.10,
-	StartingTroops = 25000,
+	StartingTroops = GameConfig.StartingTroops,
 	NeutralAttackDivisor = 5,
 	MinimumAttackFraction = 0.05,
 	MaximumAttackFraction = 1.00,
 	FrontierCaptureChance = 0.80,
 	CaptureNeighborBonus = 0.12,
 	FrontierResistanceScale = 0.25,
-	ExpansionBudgetMultiplier = 0.65,
+	ExpansionBudgetMultiplier = 0.65 * GameConfig.LandExpansionRateScale,
 	TerrainPriority = table.freeze({ [1] = 1.0, [2] = 1.5, [3] = 2.0 }),
 	TerrainDefenseMagnitude = table.freeze({ [1] = 80, [2] = 100, [3] = 120 }),
 	TerrainSpeed = table.freeze({ [1] = 16.5, [2] = 20.0, [3] = 25.0 }),
@@ -97,6 +99,8 @@ function TerritorySimulation.new(config)
 	self._capitalComponent = component
 	self._getTerrainType = config.GetTerrainType
 	self._getLandComponentId = config.GetLandComponentId
+	self._canClaimCell = config.CanClaimCell or function() return true end
+	self._claimCell = config.ClaimCell or function() return true end
 	self._seed = config.Seed or self._spawnIndex
 	self._config = config.PrototypeConfig or prototype
 	self._states = buffer.create(config.Width * config.Height)
@@ -149,9 +153,14 @@ end
 function TerritorySimulation:_regenerateAvailableTroops()
 	if self._capacityDirty then self:_recalculateMaxTroops() end
 	local available = math.clamp(self._availableTroops, 0, self._maxTroops)
-	local baseIncrease = 10 + math.pow(available, 0.73) / 4
 	local capacityRatio = math.max(0, 1 - available / self._maxTroops)
-	self._availableTroops = math.clamp(available + baseIncrease * capacityRatio, 0, self._maxTroops)
+	local landGrowthPerSecond = GameConfig.TroopGrowthBasePerSecond
+		+ math.pow(math.max(self._ownedCount, 0), GameConfig.TroopGrowthLandExponent)
+			* GameConfig.TroopGrowthPerLandUnit
+	local growthThisTick = landGrowthPerSecond
+		* math.pow(capacityRatio, GameConfig.TroopGrowthCapacityExponent)
+		* self._config.TickIntervalSeconds
+	self._availableTroops = math.clamp(available + growthThisTick, 0, self._maxTroops)
 	self._lastRegenerationAmount = self._availableTroops - available
 end
 
@@ -172,6 +181,7 @@ function TerritorySimulation:_isNeutralLand(x: number, y: number): boolean
 	local index = self:_index(x, y)
 	local state = buffer.readu8(self._states, index)
 	if state == STATE_OWNED then return false end
+	if not self._canClaimCell(x, y) then return false end
 	local terrain = self._getTerrainType(x, y)
 	return terrain ~= nil and terrain >= 1 and terrain <= 3
 		and self._getLandComponentId(x, y) == self._capitalComponent
@@ -359,7 +369,7 @@ function TerritorySimulation:ClaimSpawn(): { number }
 		local x = index % self._width
 		local y = math.floor(index / self._width)
 		local dx, dy = x - self._spawnX, y - self._spawnY
-		if dx * dx + dy * dy <= radiusSquared and self:_isNeutralLand(x, y) then
+		if dx * dx + dy * dy <= radiusSquared and self:_isNeutralLand(x, y) and self._claimCell(x, y) then
 			buffer.writeu8(self._states, index, STATE_OWNED)
 			self._ownedCount += 1
 			self:_recordClaim(index)
@@ -389,6 +399,22 @@ function TerritorySimulation:CanAttackNeutral(x: number, y: number): boolean
 	if not self._spawnClaimed or not isInteger(x) or not isInteger(y) then return false end
 	if not self:_isNeutralLand(x, y) then return false end
 	return self._ownedBorderCount > 0
+end
+
+function TerritorySimulation:GetNeutralFrontierCell(): Vector2?
+	if not self._spawnClaimed then return nil end
+	local borderIndices = {}
+	for index in self._ownedBorder do table.insert(borderIndices, index) end
+	table.sort(borderIndices)
+	for _, index in borderIndices do
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		for _, direction in DIRECTIONS do
+			local nx, ny = x + direction.X, y + direction.Y
+			if self:_isNeutralLand(nx, ny) then return Vector2.new(nx, ny) end
+		end
+	end
+	return nil
 end
 
 function TerritorySimulation:StartOrReinforceAttack(x: number, y: number): (boolean, string?)
@@ -446,6 +472,14 @@ function TerritorySimulation:Step(): { number }
 			self._queuedVersions[node.index] = nil
 			buffer.writeu8(self._states, node.index, STATE_NEUTRAL)
 			self._liveFrontierCount -= 1
+			continue
+		end
+
+		if not self._claimCell(node.x, node.y) then
+			self._queuedVersions[node.index] = nil
+			buffer.writeu8(self._states, node.index, STATE_NEUTRAL)
+			self._liveFrontierCount -= 1
+			self:_refreshOwnedBorder(node.x, node.y)
 			continue
 		end
 

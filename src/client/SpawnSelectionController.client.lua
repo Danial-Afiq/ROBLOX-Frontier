@@ -5,8 +5,12 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
-local TerritoryRenderer = require(script.Parent:WaitForChild("TerritoryRenderer"))
+local BotManager = require(script.Parent:WaitForChild("BotManager"))
+local BotSpawnPreview = require(script.Parent:WaitForChild("BotSpawnPreview"))
+local GameConfig = require(script.Parent:WaitForChild("GameConfig"))
 local TerritorySimulation = require(script.Parent:WaitForChild("TerritorySimulation"))
+local TerritoryWorld = require(script.Parent:WaitForChild("TerritoryWorld"))
+local WorldTerritoryRenderer = require(script.Parent:WaitForChild("WorldTerritoryRenderer"))
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
@@ -66,6 +70,9 @@ local pointerLast = Vector2.zero
 local pointerMoved = false
 local territorySimulation = nil
 local territoryRenderer = nil
+local territoryWorld = nil
+local botManager = nil
+local botSpawnPreview = nil
 local attackFraction = 1 / TerritorySimulation.PrototypeConfig.NeutralAttackDivisor
 local placeholderGold = 2070000
 
@@ -384,6 +391,7 @@ local function updateMarkerScale()
 end
 
 local function updateMarkerHover(screenPosition: Vector2)
+	if botSpawnPreview then botSpawnPreview:UpdateHover(screenPosition) end
 	if not spawnMarker.Visible then
 		hoverLabel.Visible = false
 		return
@@ -434,6 +442,8 @@ local function applyMapTransform()
 	mapContainer.Position = UDim2.new(0.5, pan.X, 0.5, pan.Y)
 	updateMarkerScale()
 	updateTerritoryLabelScale()
+	if botManager then botManager:SetZoom(zoom) end
+	if botSpawnPreview then botSpawnPreview:SetZoom(zoom) end
 end
 
 local function updateOverlayLayout()
@@ -501,6 +511,7 @@ local function selectAt(screenPosition: Vector2)
 	end
 
 	selectedCell = Vector2.new(cellX, cellY)
+	if botSpawnPreview then botSpawnPreview:SetPlayerSpawn(selectedCell) end
 	spawnMarker.Position = UDim2.fromScale(
 		(cellX + 0.5) / mapData.Width,
 		(cellY + 0.5) / mapData.Height
@@ -541,8 +552,8 @@ local function updateTerritoryStatus()
 	updateStrategyHud()
 end
 
-local function isTerritoryOwned(x: number, y: number): boolean
-	return territorySimulation ~= nil and territorySimulation:GetState(x, y) == 2
+local function getTerritoryOwnerId(x: number, y: number): number
+	return if territoryWorld then territoryWorld:GetOwnerId(x, y) or 0 else 0
 end
 
 local function enterIdleState()
@@ -717,14 +728,10 @@ confirmButton.Activated:Connect(function()
 	end
 
 	local rendererCallOk, rendererResult, rendererError = pcall(function()
-		return TerritoryRenderer.new({
+		return WorldTerritoryRenderer.new({
 			MapContainer = mapContainer,
 			Width = mapData.Width,
 			Height = mapData.Height,
-			Color = playerColor,
-			Alpha = 165,
-			BorderColor = playerColor:Lerp(Color3.new(0, 0, 0), 0.58),
-			BorderAlpha = 225,
 		})
 	end)
 	if not rendererCallOk or rendererResult == nil then
@@ -736,6 +743,8 @@ confirmButton.Activated:Connect(function()
 		return
 	end
 
+	local world = TerritoryWorld.new(mapData.Width, mapData.Height)
+	rendererResult:RegisterOwner(1, playerColor, 165, playerColor:Lerp(Color3.new(0, 0, 0), 0.58), 225)
 	local simulationOk, simulationResult = pcall(function()
 		return TerritorySimulation.new({
 			Width = mapData.Width,
@@ -744,6 +753,8 @@ confirmButton.Activated:Connect(function()
 			SpawnY = spawnY,
 			GetTerrainType = mapData.GetTerrainType,
 			GetLandComponentId = mapData.GetLandComponentId,
+			CanClaimCell = function(x, y) return world:IsNeutral(x, y) end,
+			ClaimCell = function(x, y) return world:TryClaim(1, x, y) end,
 			Seed = localPlayer.UserId + spawnY * mapData.Width + spawnX,
 		})
 	end)
@@ -759,6 +770,7 @@ confirmButton.Activated:Connect(function()
 
 	territoryRenderer = rendererResult
 	territorySimulation = simulationResult
+	territoryWorld = world
 	territorySimulation:SetAttackFraction(attackFraction)
 	isConfirmed = true
 	gameScreen:SetAttribute("SelectedCellX", spawnX)
@@ -775,7 +787,29 @@ confirmButton.Activated:Connect(function()
 	territoryLabel.Visible = true
 	gameHud.Visible = true
 	local initialClaims = territorySimulation:ClaimSpawn()
-	territoryRenderer:QueueOwned(initialClaims, isTerritoryOwned)
+	territoryRenderer:QueueClaims(initialClaims, getTerritoryOwnerId)
+	local botRoster = if botSpawnPreview then botSpawnPreview:FreezeRoster() else nil
+	local botOk, botResult = pcall(function()
+		return BotManager.new({
+			World = territoryWorld,
+			Renderer = territoryRenderer,
+			MapData = mapData,
+			MapContainer = mapContainer,
+			PlayerSpawn = Vector2.new(spawnX, spawnY),
+			BotCount = GameConfig.BotCount,
+			FirstOwnerId = GameConfig.BotFirstOwnerId,
+			Roster = botRoster,
+			Seed = math.floor(os.clock() * 1000000) + localPlayer.UserId,
+		})
+	end)
+	if not botOk then
+		warn("Failed to create bots:", botResult)
+	else
+		botManager = botResult
+		botManager:SetZoom(zoom)
+	end
+	if botSpawnPreview then botSpawnPreview:Destroy() botSpawnPreview = nil end
+	gameScreen:SetAttribute("BotCount", if botManager then botManager:GetBotCount() else 0)
 	setConfirmEnabled(false)
 	enterIdleState()
 	print(string.format("Starting territory created at terrain cell (%d, %d) with %d cells", spawnX, spawnY, #initialClaims))
@@ -785,7 +819,8 @@ confirmButton.Activated:Connect(function()
 			task.wait(EXPANSION_TICK_INTERVAL)
 			local wasActive = territorySimulation:IsAttackActive()
 			local claimed = territorySimulation:Step()
-			territoryRenderer:QueueOwned(claimed, isTerritoryOwned)
+			territoryRenderer:QueueClaims(claimed, getTerritoryOwnerId)
+			if botManager then botManager:Step(EXPANSION_TICK_INTERVAL) end
 			updateTerritoryStatus()
 			if wasActive and not territorySimulation:IsAttackActive() then
 				enterIdleState()
@@ -813,6 +848,15 @@ gameScreen:SetAttribute("MaxTroops", 100000)
 gameScreen:SetAttribute("ActiveAttackTroops", 0)
 gameScreen:SetAttribute("LiveFrontierCount", 0)
 gameScreen:SetAttribute("TroopReplenishPerSecond", 0)
+botSpawnPreview = BotSpawnPreview.new({
+	MapContainer = mapContainer,
+	MapData = mapData,
+	BotCount = GameConfig.BotCount,
+	FirstOwnerId = GameConfig.BotFirstOwnerId,
+	Seed = math.floor(os.clock() * 1000000) + localPlayer.UserId,
+})
+botSpawnPreview:SetZoom(zoom)
+gameScreen:SetAttribute("BotCount", GameConfig.BotCount)
 gameScreen:SetAttribute("TerritoryTileCount", 0)
 gameScreen:SetAttribute("AttackPercent", attackFraction * 100)
 gameScreen:SetAttribute("Gold", placeholderGold)
