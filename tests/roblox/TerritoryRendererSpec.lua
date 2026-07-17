@@ -172,11 +172,15 @@ function Spec.Run()
 	assert(buffer.readu8(combatPixels, 4) == 112, "defender border uses dull red")
 	assert(buffer.readu8(combatPixels, 7) == 72, "defender border is strongly translucent")
 	combatOwners[1] = 1
+	-- The server sends the combat front for the new ownership revision before the
+	-- client gradually reveals that revision. Painting the captured cell must not
+	-- erase the synchronized front and expose the normal dark ownership border.
+	combatRenderer:UpdateCombatFront({ 1 }, { 2 }, combatOwnerAt)
 	combatRenderer:QueueClaims({ 1 }, combatOwnerAt)
 	combatRenderer:FlushForTesting()
 	local capturedPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
-	assert(buffer.readu8(capturedPixels, 0) ~= 176, "ownership changes must invalidate stale attacker styling")
-	assert(buffer.readu8(capturedPixels, 4) ~= 112, "captured cells must not retain the old defender styling")
+	assert(buffer.readu8(capturedPixels, 4) == 176, "ownership presentation preserves the current attacker combat border")
+	assert(buffer.readu8(capturedPixels, 8) == 112, "ownership presentation preserves the current defender combat border")
 	combatRenderer:UpdateCombatFront({}, {}, combatOwnerAt)
 	combatRenderer:FlushForTesting()
 	local restoredPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))

@@ -198,23 +198,18 @@ function WorldTerritoryRenderer:QueueClaims(indices, getOwnerId)
 	for _, index in indices do
 		if type(index) == "number" and index % 1 == 0 and index >= 0 and index < self._width * self._height then
 			affected[index] = true
-			self._combatStyles[index] = nil
 			local x, y = index % self._width, math.floor(index / self._width)
 			if x > 0 then
 				affected[index - 1] = true
-				self._combatStyles[index - 1] = nil
 			end
 			if x + 1 < self._width then
 				affected[index + 1] = true
-				self._combatStyles[index + 1] = nil
 			end
 			if y > 0 then
 				affected[index - self._width] = true
-				self._combatStyles[index - self._width] = nil
 			end
 			if y + 1 < self._height then
 				affected[index + self._width] = true
-				self._combatStyles[index + self._width] = nil
 			end
 		end
 	end
