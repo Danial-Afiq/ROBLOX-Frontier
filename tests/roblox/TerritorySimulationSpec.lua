@@ -81,6 +81,7 @@ end
 function Spec.Run()
 	local TerritorySimulation = require(game.StarterPlayer.StarterPlayerScripts.TerritorySimulation)
 	local TerritoryWorld = require(game.StarterPlayer.StarterPlayerScripts.TerritoryWorld)
+	local GameConfig = require(game.StarterPlayer.StarterPlayerScripts.GameConfig)
 	local base = TerritorySimulation.PrototypeConfig
 
 	do
@@ -196,26 +197,29 @@ function Spec.Run()
 
 	do
 		local simulation = select(1, runScenario(TerritorySimulation, 1, base))
-		assertEqual(simulation:GetAvailableTroops(), 25000, "starting troops")
+		assertEqual(simulation:GetAvailableTroops(), base.StartingTroops, "starting troops")
 		assertEqual(simulation:GetAttackFraction(), 0.2, "default attack fraction")
 		assertEqual(simulation:SetAttackFraction(0.4), 0.4, "attack slider fraction")
 		assert(simulation:StartOrReinforceAttack(0, 0), "first attack should start")
-		assertEqual(simulation:GetAvailableTroops(), 15000, "slider-controlled first commitment")
-		assertEqual(simulation:GetActiveAttackTroops(), 10000, "slider-controlled first active troops")
+		local firstCommit = math.floor(base.StartingTroops * 0.4)
+		local afterFirst = base.StartingTroops - firstCommit
+		assertEqual(simulation:GetAvailableTroops(), afterFirst, "slider-controlled first commitment")
+		assertEqual(simulation:GetActiveAttackTroops(), firstCommit, "slider-controlled first active troops")
 		simulation:SetAttackFraction(0.2)
 		assert(simulation:StartOrReinforceAttack(0, 0), "second click should reinforce")
-		assertEqual(simulation:GetAvailableTroops(), 12000, "reinforcement commitment")
-		assertEqual(simulation:GetActiveAttackTroops(), 13000, "reinforced active troops")
+		local secondCommit = math.floor(afterFirst * 0.2)
+		assertEqual(simulation:GetAvailableTroops(), afterFirst - secondCommit, "reinforcement commitment")
+		assertEqual(simulation:GetActiveAttackTroops(), firstCommit + secondCommit, "reinforced active troops")
 		assert(simulation:GetLiveFrontierCount() > 0, "live frontier count must be tracked separately")
 		assert(simulation:CancelAttack(), "active attack should cancel")
-		assertEqual(simulation:GetAvailableTroops(), 25000, "cancel should return positive survivors")
+		assertEqual(simulation:GetAvailableTroops(), base.StartingTroops, "cancel should return positive survivors")
 		for y = 0, 14 do
 			for x = 0, 14 do assert(simulation:GetState(x, y) ~= 1, "cancel must clear queued state") end
 		end
 	end
 
 	do
-		local costs = { [1] = 16, [2] = 20, [3] = 24 }
+		local costs = base.TerrainTroopCost
 		for terrainType, expectedCost in costs do
 			local simulation = select(1, runScenario(TerritorySimulation, terrainType, base))
 			simulation:StartOrReinforceAttack(0, 0)
@@ -228,10 +232,9 @@ function Spec.Run()
 		local plainsBudget = (2000 * base.TerrainSpeed[1]) / committed
 		local highlandBudget = (2000 * base.TerrainSpeed[2]) / committed
 		local mountainBudget = (2000 * base.TerrainSpeed[3]) / committed
-		assert(math.abs(plainsBudget - 6.6) < 0.0001, "plains tile budget remains floating point")
-		assertEqual(highlandBudget, 8, "highland tile budget")
-		assertEqual(mountainBudget, 10, "mountain tile budget")
 		assert(plainsBudget < highlandBudget and highlandBudget < mountainBudget, "normal commitment preserves terrain differences")
+		assert(highlandBudget / plainsBudget >= 2, "highland resistance must be visibly stronger than plains")
+		assert(mountainBudget / highlandBudget >= 1.5, "mountain resistance must be visibly stronger than highland")
 	end
 
 	do
@@ -249,7 +252,10 @@ function Spec.Run()
 	end
 
 	do
-		assert(math.abs(base.ExpansionBudgetMultiplier - 0.455) < 0.000001, "expansion rate must be reduced by exactly thirty percent")
+		assert(
+			math.abs(base.ExpansionBudgetMultiplier - 0.65 * GameConfig.LandExpansionRateScale) < 0.000001,
+			"expansion rate must use the central land expansion scale"
+		)
 		local slow = select(1, runScenario(TerritorySimulation, 1, base))
 		local fastConfig = prototypeWith(base, { ExpansionBudgetMultiplier = 2 })
 		local fast = select(1, runScenario(TerritorySimulation, 1, fastConfig))
@@ -297,7 +303,7 @@ function Spec.Run()
 		simulation:StartOrReinforceAttack(0, 0)
 		simulation:Step()
 		assertEqual(simulation:GetActiveAttackTroops(), 0, "troop exhaustion must clamp to zero")
-		assert(simulation:GetAvailableTroops() > 0 and simulation:GetAvailableTroops() < 10, "fully consumed attack troops must not return beyond slower land-based regeneration")
+		assert(simulation:GetAvailableTroops() >= 10 and simulation:GetAvailableTroops() < 20, "fully consumed attack troops retain baseline population growth")
 		assert(not simulation:IsAttackActive(), "exhausted attack must stop")
 	end
 
@@ -316,7 +322,11 @@ function Spec.Run()
 		local maxBefore = simulation:GetMaxTroops()
 		local claimed = simulation:Step()
 		assert(simulation:GetAvailableTroops() > availableBeforeAttackTick, "available troops regenerate during attack")
-		assertEqual(activeBefore - simulation:GetActiveAttackTroops(), #claimed * 16, "active attack troops only incur expansion losses")
+		assertEqual(
+			activeBefore - simulation:GetActiveAttackTroops(),
+			#claimed * base.TerrainTroopCost[1],
+			"active attack troops only incur expansion losses"
+		)
 		assert(simulation:GetMaxTroops() > maxBefore, "land gained raises maximum troops in the same attack")
 
 		local farBelow = simulation:GetAvailableTroops()

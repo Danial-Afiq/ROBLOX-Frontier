@@ -5,6 +5,15 @@ local WorldTerritoryRenderer = {}
 WorldTerritoryRenderer.__index = WorldTerritoryRenderer
 
 local MAX_TILE_SIZE = 1024
+local DIRTY_CHUNK_SIZE = 32
+local DEFAULT_MAX_PIXELS_PER_FRAME = 32768
+local DEFAULT_MAX_WRITES_PER_FRAME = 64
+local DEFAULT_MAX_RENDER_MILLISECONDS = 4.0
+local ATTACKER_COMBAT_STYLE = -1
+local DEFENDER_COMBAT_STYLE = -2
+local ATTACKER_COMBAT_RGBA = { 176, 42, 47, 225 }
+local DEFENDER_COMBAT_RGBA = { 112, 57, 60, 72 }
+local TRANSPARENT_RGBA = { 0, 0, 0, 0 }
 
 local function colorByte(value: number): number
 	return math.clamp(math.floor(value * 255 + 0.5), 0, 255)
@@ -18,6 +27,12 @@ function WorldTerritoryRenderer.new(config)
 	assert(config.MapContainer and config.MapContainer:IsA("GuiObject"), "MapContainer must be a GuiObject")
 	assert(type(config.Width) == "number" and config.Width > 0, "Width must be positive")
 	assert(type(config.Height) == "number" and config.Height > 0, "Height must be positive")
+	local maxPixelsPerFrame = config.MaxPixelsPerFrame or DEFAULT_MAX_PIXELS_PER_FRAME
+	local maxWritesPerFrame = config.MaxRunsPerFrame or DEFAULT_MAX_WRITES_PER_FRAME
+	local maxRenderMilliseconds = config.MaxRenderMilliseconds or DEFAULT_MAX_RENDER_MILLISECONDS
+	assert(maxPixelsPerFrame % 1 == 0 and maxPixelsPerFrame >= 1, "MaxPixelsPerFrame must be a positive integer")
+	assert(maxWritesPerFrame % 1 == 0 and maxWritesPerFrame >= 1, "MaxRunsPerFrame must be a positive integer")
+	assert(type(maxRenderMilliseconds) == "number" and maxRenderMilliseconds > 0, "MaxRenderMilliseconds must be positive")
 
 	local columns = math.ceil(config.Width / MAX_TILE_SIZE)
 	local rows = math.ceil(config.Height / MAX_TILE_SIZE)
@@ -25,7 +40,6 @@ function WorldTerritoryRenderer.new(config)
 	local balancedHeight = math.ceil(config.Height / rows)
 	local editableImages = {}
 	local tiles = {}
-
 	local overlay = Instance.new("Frame")
 	overlay.Name = "TerritoryOverlay"
 	overlay.Size = UDim2.fromScale(1, 1)
@@ -74,8 +88,15 @@ function WorldTerritoryRenderer.new(config)
 			label.ImageContent = Content.fromObject(image)
 			label.Parent = overlay
 			table.insert(tiles, {
-				originX = originX, originY = originY, width = tileWidth, height = tileHeight,
-				editableImage = image, dirty = {},
+				originX = originX,
+				originY = originY,
+				width = tileWidth,
+				height = tileHeight,
+				chunkColumns = math.ceil(tileWidth / DIRTY_CHUNK_SIZE),
+				editableImage = image,
+				pendingChunks = {},
+				pendingChunkSet = {},
+				pendingChunkHead = 1,
 			})
 		end
 	end
@@ -87,10 +108,21 @@ function WorldTerritoryRenderer.new(config)
 	self._balancedWidth, self._balancedHeight = balancedWidth, balancedHeight
 	self._tiles, self._editableImages, self._overlay = tiles, editableImages, overlay
 	self._palettes = {}
+	self._combatStyles = {}
+	self._getOwnerId = nil
+	self._ownerBuffer = nil
+	self._maxPixelsPerFrame = maxPixelsPerFrame
+	self._maxWritesPerFrame = maxWritesPerFrame
+	self._maxRenderMilliseconds = maxRenderMilliseconds
 	self._nextTile = 1
 	self._destroyed = false
-	self._renderConnection = RunService.RenderStepped:Connect(function() self:_flushOneTile() end)
+	self._renderConnection = RunService.RenderStepped:Connect(function() self:_flushFrame() end)
 	return self
+end
+
+function WorldTerritoryRenderer:SetOwnershipBuffer(owners: buffer)
+	assert(typeof(owners) == "buffer" and buffer.len(owners) == self._width * self._height, "Ownership buffer size mismatch")
+	self._ownerBuffer = owners
 end
 
 function WorldTerritoryRenderer:RegisterOwner(ownerId: number, color: Color3, alpha: number?, borderColor: Color3?, borderAlpha: number?)
@@ -110,95 +142,217 @@ function WorldTerritoryRenderer:_tileForCell(x, y)
 	return tile, x - tile.originX, y - tile.originY
 end
 
-function WorldTerritoryRenderer:_queuePixel(x, y, style)
+function WorldTerritoryRenderer:_queueChunkForCell(x, y)
 	local tile, localX, localY = self:_tileForCell(x, y)
-	tile.dirty[localY * tile.width + localX] = style
+	local chunkX = math.floor(localX / DIRTY_CHUNK_SIZE)
+	local chunkY = math.floor(localY / DIRTY_CHUNK_SIZE)
+	local key = chunkY * tile.chunkColumns + chunkX
+	if tile.pendingChunkSet[key] then return end
+	tile.pendingChunkSet[key] = true
+	table.insert(tile.pendingChunks, key)
+end
+
+function WorldTerritoryRenderer:_styleForCell(index)
+	local combatStyle = self._combatStyles[index]
+	if combatStyle ~= nil then return combatStyle end
+	local x, y = index % self._width, math.floor(index / self._width)
+	local ownerId
+	if self._ownerBuffer then
+		ownerId = buffer.readu8(self._ownerBuffer, index)
+	elseif self._getOwnerId then
+		ownerId = self._getOwnerId(x, y) or 0
+	else
+		return 0
+	end
+	if ownerId == 0 then return 0 end
+	local border = x == 0 or y == 0 or x + 1 == self._width or y + 1 == self._height
+	if not border then
+		if self._ownerBuffer then
+			border = buffer.readu8(self._ownerBuffer, index - 1) ~= ownerId
+				or buffer.readu8(self._ownerBuffer, index + 1) ~= ownerId
+				or buffer.readu8(self._ownerBuffer, index - self._width) ~= ownerId
+				or buffer.readu8(self._ownerBuffer, index + self._width) ~= ownerId
+		else
+			border = self._getOwnerId(x - 1, y) ~= ownerId or self._getOwnerId(x + 1, y) ~= ownerId
+				or self._getOwnerId(x, y - 1) ~= ownerId or self._getOwnerId(x, y + 1) ~= ownerId
+		end
+	end
+	return ownerId * 2 + if border then 1 else 0
+end
+
+function WorldTerritoryRenderer:_rgbaForStyle(style)
+	if style == ATTACKER_COMBAT_STYLE then return ATTACKER_COMBAT_RGBA end
+	if style == DEFENDER_COMBAT_STYLE then return DEFENDER_COMBAT_RGBA end
+	if style > 0 then
+		local palette = self._palettes[math.floor(style / 2)]
+		if palette then return if style % 2 == 1 then palette.border else palette.fill end
+	end
+	return TRANSPARENT_RGBA
 end
 
 function WorldTerritoryRenderer:QueueClaims(indices, getOwnerId)
 	if self._destroyed then return end
 	assert(type(getOwnerId) == "function", "getOwnerId must be a function")
+	self._getOwnerId = getOwnerId
 	local affected = {}
 	for _, index in indices do
 		if type(index) == "number" and index % 1 == 0 and index >= 0 and index < self._width * self._height then
 			affected[index] = true
+			self._combatStyles[index] = nil
 			local x, y = index % self._width, math.floor(index / self._width)
-			if x > 0 then affected[index - 1] = true end
-			if x + 1 < self._width then affected[index + 1] = true end
-			if y > 0 then affected[index - self._width] = true end
-			if y + 1 < self._height then affected[index + self._width] = true end
-		end
-	end
-	for index in affected do
-		local x, y = index % self._width, math.floor(index / self._width)
-		local ownerId = getOwnerId(x, y) or 0
-		if ownerId == 0 then
-			self:_queuePixel(x, y, 0)
-		else
-			local border = x == 0 or y == 0 or x + 1 == self._width or y + 1 == self._height
-			if not border then
-				border = getOwnerId(x - 1, y) ~= ownerId or getOwnerId(x + 1, y) ~= ownerId
-					or getOwnerId(x, y - 1) ~= ownerId or getOwnerId(x, y + 1) ~= ownerId
+			if x > 0 then
+				affected[index - 1] = true
+				self._combatStyles[index - 1] = nil
 			end
-			self:_queuePixel(x, y, ownerId * 2 + if border then 1 else 0)
+			if x + 1 < self._width then
+				affected[index + 1] = true
+				self._combatStyles[index + 1] = nil
+			end
+			if y > 0 then
+				affected[index - self._width] = true
+				self._combatStyles[index - self._width] = nil
+			end
+			if y + 1 < self._height then
+				affected[index + self._width] = true
+				self._combatStyles[index + self._width] = nil
+			end
 		end
+	end
+	local ordered = {}
+	for index in affected do table.insert(ordered, index) end
+	table.sort(ordered)
+	for _, index in ordered do self:_queueChunkForCell(index % self._width, math.floor(index / self._width)) end
+end
+
+function WorldTerritoryRenderer:UpdateCombatFront(attackerIndices, defenderIndices, getOwnerId)
+	if self._destroyed then return end
+	assert(type(getOwnerId) == "function", "getOwnerId must be a function")
+	self._getOwnerId = getOwnerId
+	local nextStyles = {}
+	for _, index in defenderIndices do
+		if type(index) == "number" and index % 1 == 0 and index >= 0 and index < self._width * self._height then
+			nextStyles[index] = DEFENDER_COMBAT_STYLE
+		end
+	end
+	for _, index in attackerIndices do
+		if type(index) == "number" and index % 1 == 0 and index >= 0 and index < self._width * self._height then
+			nextStyles[index] = ATTACKER_COMBAT_STYLE
+		end
+	end
+	local affected = {}
+	for index in self._combatStyles do affected[index] = true end
+	for index in nextStyles do affected[index] = true end
+	self._combatStyles = nextStyles
+	for index in affected do self:_queueChunkForCell(index % self._width, math.floor(index / self._width)) end
+end
+
+function WorldTerritoryRenderer:_chunkBounds(tile, key)
+	local chunkX = key % tile.chunkColumns
+	local chunkY = math.floor(key / tile.chunkColumns)
+	local x = chunkX * DIRTY_CHUNK_SIZE
+	local y = chunkY * DIRTY_CHUNK_SIZE
+	return x, y, math.min(DIRTY_CHUNK_SIZE, tile.width - x), math.min(DIRTY_CHUNK_SIZE, tile.height - y)
+end
+
+function WorldTerritoryRenderer:_writeChunk(tile, key)
+	local localX, localY, width, height = self:_chunkBounds(tile, key)
+	local pixels = buffer.create(width * height * 4)
+	for y = 0, height - 1 do
+		for x = 0, width - 1 do
+			local globalX = tile.originX + localX + x
+			local globalY = tile.originY + localY + y
+			local rgba = self:_rgbaForStyle(self:_styleForCell(globalY * self._width + globalX))
+			local offset = (y * width + x) * 4
+			for channel = 1, 4 do buffer.writeu8(pixels, offset + channel - 1, rgba[channel]) end
+		end
+	end
+	tile.editableImage:WritePixelsBuffer(Vector2.new(localX, localY), Vector2.new(width, height), pixels)
+	return width * height
+end
+
+function WorldTerritoryRenderer:_compactChunkQueue(tile)
+	if tile.pendingChunkHead > #tile.pendingChunks then
+		table.clear(tile.pendingChunks)
+		tile.pendingChunkHead = 1
+	elseif tile.pendingChunkHead > 1024 and tile.pendingChunkHead > #tile.pendingChunks / 2 then
+		local compacted = table.create(#tile.pendingChunks - tile.pendingChunkHead + 1)
+		for position = tile.pendingChunkHead, #tile.pendingChunks do table.insert(compacted, tile.pendingChunks[position]) end
+		tile.pendingChunks = compacted
+		tile.pendingChunkHead = 1
 	end
 end
 
-function WorldTerritoryRenderer:_writeRun(tile, y, startX, endX, style)
-	local length = endX - startX + 1
-	local pixels = buffer.create(length * 4)
-	local rgba = { 0, 0, 0, 0 }
-	if style > 0 then
-		local ownerId = math.floor(style / 2)
-		local palette = self._palettes[ownerId]
-		if palette then rgba = if style % 2 == 1 then palette.border else palette.fill end
-	end
-	for pixel = 0, length - 1 do
-		local offset = pixel * 4
-		for channel = 1, 4 do buffer.writeu8(pixels, offset + channel - 1, rgba[channel]) end
-	end
-	tile.editableImage:WritePixelsBuffer(Vector2.new(startX, y), Vector2.new(length, 1), pixels)
+function WorldTerritoryRenderer:_popChunk(tile)
+	if tile.pendingChunkHead > #tile.pendingChunks then self:_compactChunkQueue(tile) return nil end
+	local key = tile.pendingChunks[tile.pendingChunkHead]
+	tile.pendingChunkHead += 1
+	tile.pendingChunkSet[key] = nil
+	self:_compactChunkQueue(tile)
+	return key
 end
 
-function WorldTerritoryRenderer:_flushTile(tile)
-	local indices = {}
-	for index in tile.dirty do table.insert(indices, index) end
-	if #indices == 0 then return false end
-	local styles = table.clone(tile.dirty)
-	table.clear(tile.dirty)
-	table.sort(indices)
-	local first = indices[1]
-	local runY, runStart, runEnd, runStyle = math.floor(first / tile.width), first % tile.width, first % tile.width, styles[first]
-	for position = 2, #indices do
-		local index = indices[position]
-		local y, x, style = math.floor(index / tile.width), index % tile.width, styles[index]
-		if y == runY and x == runEnd + 1 and style == runStyle then
-			runEnd = x
-		else
-			self:_writeRun(tile, runY, runStart, runEnd, runStyle)
-			runY, runStart, runEnd, runStyle = y, x, x, style
-		end
+function WorldTerritoryRenderer:_requeueChunk(tile, key)
+	if tile.pendingChunkSet[key] then return end
+	tile.pendingChunkSet[key] = true
+	table.insert(tile.pendingChunks, key)
+end
+
+function WorldTerritoryRenderer:_hasPendingChunks(): boolean
+	for _, tile in self._tiles do
+		if tile.pendingChunkHead <= #tile.pendingChunks then return true end
 	end
-	self:_writeRun(tile, runY, runStart, runEnd, runStyle)
-	return true
+	return false
+end
+
+function WorldTerritoryRenderer:_flushFrame(maxPixels, maxWrites, maxMilliseconds)
+	if self._destroyed then return false end
+	maxPixels = maxPixels or self._maxPixelsPerFrame
+	maxWrites = maxWrites or self._maxWritesPerFrame
+	maxMilliseconds = maxMilliseconds or self._maxRenderMilliseconds
+	local started = os.clock()
+	local pixels, writes = 0, 0
+	while writes < maxWrites do
+		local tileIndex, key
+		for offset = 0, #self._tiles - 1 do
+			local candidateIndex = ((self._nextTile - 1 + offset) % #self._tiles) + 1
+			local candidate = self._tiles[candidateIndex]
+			key = self:_popChunk(candidate)
+			if key ~= nil then tileIndex = candidateIndex break end
+		end
+		if tileIndex == nil then break end
+		local tile = self._tiles[tileIndex]
+		local _, _, width, height = self:_chunkBounds(tile, key)
+		local area = width * height
+		if pixels > 0 and pixels + area > maxPixels then
+			self:_requeueChunk(tile, key)
+			break
+		end
+		local ok, result = pcall(function() return self:_writeChunk(tile, key) end)
+		if not ok then self:_requeueChunk(tile, key) error(result) end
+		pixels += result
+		writes += 1
+		self._nextTile = (tileIndex % #self._tiles) + 1
+		if (os.clock() - started) * 1000 >= maxMilliseconds then break end
+	end
+	return writes > 0
 end
 
 function WorldTerritoryRenderer:_flushOneTile()
-	if self._destroyed then return end
-	for offset = 0, #self._tiles - 1 do
-		local index = ((self._nextTile - 1 + offset) % #self._tiles) + 1
-		if self:_flushTile(self._tiles[index]) then
-			self._nextTile = (index % #self._tiles) + 1
-			return
-		end
-	end
+	return self:_flushFrame()
 end
 
 function WorldTerritoryRenderer:GetTileCount(): number return #self._tiles end
-function WorldTerritoryRenderer:FlushForTesting()
-	for _, tile in self._tiles do self:_flushTile(tile) end
+
+function WorldTerritoryRenderer:GetPendingChunkCount(): number
+	local count = 0
+	for _, tile in self._tiles do count += #tile.pendingChunks - tile.pendingChunkHead + 1 end
+	return count
 end
+
+function WorldTerritoryRenderer:FlushForTesting()
+	while self:_hasPendingChunks() do self:_flushFrame(math.huge, math.huge, math.huge) end
+end
+
 function WorldTerritoryRenderer:Destroy()
 	if self._destroyed then return end
 	self._destroyed = true

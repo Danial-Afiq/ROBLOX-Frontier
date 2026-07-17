@@ -14,10 +14,11 @@ TerritorySimulation.PrototypeConfig = table.freeze({
 	CaptureNeighborBonus = 0.12,
 	FrontierResistanceScale = 0.25,
 	ExpansionBudgetMultiplier = 0.65 * GameConfig.LandExpansionRateScale,
-	TerrainPriority = table.freeze({ [1] = 1.0, [2] = 1.5, [3] = 2.0 }),
+	TerrainPriority = GameConfig.TerrainPriority,
 	TerrainDefenseMagnitude = table.freeze({ [1] = 80, [2] = 100, [3] = 120 }),
-	TerrainSpeed = table.freeze({ [1] = 16.5, [2] = 20.0, [3] = 25.0 }),
-	TerrainTroopCost = table.freeze({ [1] = 16, [2] = 20, [3] = 24 }),
+	TerrainSpeed = GameConfig.TerrainSpeed,
+	TerrainTroopCost = GameConfig.TerrainTroopCost,
+	TerrainMinimumTileBudgetCost = GameConfig.TerrainMinimumTileBudgetCost,
 	CityTroopBonusPerLevel = 250000,
 	TotalCompletedCityLevels = 0,
 })
@@ -101,6 +102,8 @@ function TerritorySimulation.new(config)
 	self._getLandComponentId = config.GetLandComponentId
 	self._canClaimCell = config.CanClaimCell or function() return true end
 	self._claimCell = config.ClaimCell or function() return true end
+	self._ownerId = config.OwnerId
+	self._getCellOwnerId = config.GetCellOwnerId
 	self._seed = config.Seed or self._spawnIndex
 	self._config = config.PrototypeConfig or prototype
 	self._states = buffer.create(config.Width * config.Height)
@@ -110,7 +113,10 @@ function TerritorySimulation.new(config)
 	self._liveFrontierCount = 0
 	self._ownedBorder = {}
 	self._ownedBorderCount = 0
+	self._combatBorder = {}
 	self._ownedCount = 0
+	self._ownedSumX = 0
+	self._ownedSumY = 0
 	self._spawnClaimed = false
 	self._attackActive = false
 	self._attackGeneration = 0
@@ -154,12 +160,10 @@ function TerritorySimulation:_regenerateAvailableTroops()
 	if self._capacityDirty then self:_recalculateMaxTroops() end
 	local available = math.clamp(self._availableTroops, 0, self._maxTroops)
 	local capacityRatio = math.max(0, 1 - available / self._maxTroops)
-	local landGrowthPerSecond = GameConfig.TroopGrowthBasePerSecond
-		+ math.pow(math.max(self._ownedCount, 0), GameConfig.TroopGrowthLandExponent)
-			* GameConfig.TroopGrowthPerLandUnit
-	local growthThisTick = landGrowthPerSecond
-		* math.pow(capacityRatio, GameConfig.TroopGrowthCapacityExponent)
-		* self._config.TickIntervalSeconds
+	local growthThisTick = (
+		GameConfig.TroopGrowthBasePerTick
+			+ math.pow(available, GameConfig.TroopGrowthReserveExponent) / GameConfig.TroopGrowthReserveDivisor
+	) * capacityRatio
 	self._availableTroops = math.clamp(available + growthThisTick, 0, self._maxTroops)
 	self._lastRegenerationAmount = self._availableTroops - available
 end
@@ -225,6 +229,37 @@ function TerritorySimulation:_refreshOwnedBorder(x: number, y: number)
 		end
 	end
 	self:_setOwnedBorder(index, hasNeutralNeighbor)
+end
+
+function TerritorySimulation:_refreshCombatBorder(x: number, y: number)
+	if self._ownerId == nil or self._getCellOwnerId == nil or not self:_inBounds(x, y) then return end
+	local index = self:_index(x, y)
+	if buffer.readu8(self._states, index) ~= STATE_OWNED then
+		self._combatBorder[index] = nil
+		return
+	end
+	local bordersEnemy = false
+	for _, direction in DIRECTIONS do
+		local nx, ny = x + direction.X, y + direction.Y
+		if self:_inBounds(nx, ny) then
+			local ownerId = self._getCellOwnerId(nx, ny)
+			if ownerId ~= nil and ownerId > 0 and ownerId ~= self._ownerId then
+				bordersEnemy = true
+				break
+			end
+		end
+	end
+	self._combatBorder[index] = if bordersEnemy then true else nil
+end
+
+function TerritorySimulation:_refreshBordersAround(x: number, y: number)
+	self:_refreshOwnedBorder(x, y)
+	self:_refreshCombatBorder(x, y)
+	for _, direction in DIRECTIONS do
+		local nx, ny = x + direction.X, y + direction.Y
+		self:_refreshOwnedBorder(nx, ny)
+		self:_refreshCombatBorder(nx, ny)
+	end
 end
 
 function TerritorySimulation:_cellResistance(index: number): number
@@ -372,6 +407,8 @@ function TerritorySimulation:ClaimSpawn(): { number }
 		if dx * dx + dy * dy <= radiusSquared and self:_isNeutralLand(x, y) and self._claimCell(x, y) then
 			buffer.writeu8(self._states, index, STATE_OWNED)
 			self._ownedCount += 1
+			self._ownedSumX += x
+			self._ownedSumY += y
 			self:_recordClaim(index)
 			table.insert(claimed, index)
 			for _, direction in DIRECTIONS do
@@ -388,7 +425,7 @@ function TerritorySimulation:ClaimSpawn(): { number }
 		end
 	end
 	for _, index in claimed do
-		self:_refreshOwnedBorder(index % self._width, math.floor(index / self._width))
+		self:_refreshBordersAround(index % self._width, math.floor(index / self._width))
 	end
 	self._capacityDirty = true
 	self:_recalculateMaxTroops()
@@ -483,21 +520,29 @@ function TerritorySimulation:Step(): { number }
 			continue
 		end
 
-		local tileBudgetCost = math.clamp((2000 * math.max(10, speed)) / self._activeAttackTroops, 5, 100)
+		local tileBudgetCost = math.clamp(
+			(2000 * speed) / self._activeAttackTroops,
+			self._config.TerrainMinimumTileBudgetCost,
+			100
+		)
 		self._queuedVersions[node.index] = nil
 		self._liveFrontierCount -= 1
 		buffer.writeu8(self._states, node.index, STATE_OWNED)
 		self._ownedCount += 1
+		self._ownedSumX += node.x
+		self._ownedSumY += node.y
 		self._capacityDirty = true
 		self:_recordClaim(node.index)
 		table.insert(claimed, node.index)
 		availableTileBudget -= tileBudgetCost
 		self._activeAttackTroops = math.max(0, self._activeAttackTroops - troopCost)
 
+		self:_refreshCombatBorder(node.x, node.y)
 		self:_refreshOwnedBorder(node.x, node.y)
 		for _, direction in DIRECTIONS do
 			local nx, ny = node.x + direction.X, node.y + direction.Y
 			self:_refreshOwnedBorder(nx, ny)
+			self:_refreshCombatBorder(nx, ny)
 			self:_enqueueOrRefresh(nx, ny)
 		end
 	end
@@ -523,6 +568,111 @@ function TerritorySimulation:CancelAttack(): boolean
 	return true
 end
 
+function TerritorySimulation:GainConqueredCell(x: number, y: number): boolean
+	if not isInteger(x) or not isInteger(y) or not self:_inBounds(x, y) then return false end
+	local index = self:_index(x, y)
+	local state = buffer.readu8(self._states, index)
+	if state == STATE_OWNED then return false end
+	if state == STATE_QUEUED then
+		self._queuedVersions[index] = nil
+		self._liveFrontierCount = math.max(0, self._liveFrontierCount - 1)
+	end
+	buffer.writeu8(self._states, index, STATE_OWNED)
+	self._ownedCount += 1
+	self._ownedSumX += x
+	self._ownedSumY += y
+	self._capacityDirty = true
+	self:_recordClaim(index)
+	self:_refreshBordersAround(x, y)
+	return true
+end
+
+function TerritorySimulation:LoseConqueredCell(x: number, y: number): boolean
+	if not isInteger(x) or not isInteger(y) or not self:_inBounds(x, y) then return false end
+	local index = self:_index(x, y)
+	if buffer.readu8(self._states, index) ~= STATE_OWNED then return false end
+	buffer.writeu8(self._states, index, STATE_NEUTRAL)
+	self._ownedCount = math.max(0, self._ownedCount - 1)
+	self._ownedSumX -= x
+	self._ownedSumY -= y
+	self._capacityDirty = true
+	self:_setOwnedBorder(index, false)
+	self._combatBorder[index] = nil
+	self:_refreshBordersAround(x, y)
+	return true
+end
+
+function TerritorySimulation:GetCombatFrontier(targetOwnerId: number): { number }
+	if self._getCellOwnerId == nil then return {} end
+	local frontier = {}
+	local seen = {}
+	local candidateBorders = {}
+	for index in self._ownedBorder do candidateBorders[index] = true end
+	for index in self._combatBorder do candidateBorders[index] = true end
+	for index in candidateBorders do
+		local x, y = index % self._width, math.floor(index / self._width)
+		for _, direction in DIRECTIONS do
+			local nx, ny = x + direction.X, y + direction.Y
+			if self:_inBounds(nx, ny) and self._getCellOwnerId(nx, ny) == targetOwnerId then
+				local targetIndex = self:_index(nx, ny)
+				if not seen[targetIndex] then
+					seen[targetIndex] = true
+					table.insert(frontier, targetIndex)
+				end
+			end
+		end
+	end
+	table.sort(frontier)
+	return frontier
+end
+
+function TerritorySimulation:GetAdjacentEnemyOwnerIds(): { number }
+	if self._getCellOwnerId == nil then return {} end
+	local owners = {}
+	local candidateBorders = {}
+	for index in self._ownedBorder do candidateBorders[index] = true end
+	for index in self._combatBorder do candidateBorders[index] = true end
+	for index in candidateBorders do
+		local x, y = index % self._width, math.floor(index / self._width)
+		for _, direction in DIRECTIONS do
+			local ownerId = self._getCellOwnerId(x + direction.X, y + direction.Y)
+			if ownerId ~= nil and ownerId > 0 and ownerId ~= self._ownerId then owners[ownerId] = true end
+		end
+	end
+	local result = {}
+	for ownerId in owners do table.insert(result, ownerId) end
+	table.sort(result)
+	return result
+end
+
+function TerritorySimulation:CommitAvailableTroops(fraction: number?): number
+	local commitFraction = math.clamp(fraction or self._attackFraction, 0, 1)
+	return self:CommitAvailableTroopsAmount(math.floor(self._availableTroops * commitFraction))
+end
+
+function TerritorySimulation:CommitAvailableTroopsAmount(amount: number): number
+	if type(amount) ~= "number" or amount ~= amount then return 0 end
+	local committed = math.min(math.floor(math.max(0, amount)), math.floor(self._availableTroops))
+	if committed < 1 then return 0 end
+	self._availableTroops -= committed
+	return committed
+end
+
+function TerritorySimulation:ReturnAvailableTroops(amount: number): number
+	if type(amount) ~= "number" or amount <= 0 then return 0 end
+	if self._capacityDirty then self:_recalculateMaxTroops() end
+	local before = self._availableTroops
+	self._availableTroops = math.min(self._maxTroops, before + amount)
+	return self._availableTroops - before
+end
+
+function TerritorySimulation:RemoveDefendingTroops(amount: number): number
+	if type(amount) ~= "number" or amount <= 0 then return 0 end
+	local removed = math.min(self._availableTroops, amount)
+	self._availableTroops -= removed
+	return removed
+end
+
 function TerritorySimulation:GetState(x: number, y: number): number?
 	if not isInteger(x) or not isInteger(y) or not self:_inBounds(x, y) then return nil end
 	return buffer.readu8(self._states, self:_index(x, y))
@@ -539,6 +689,10 @@ function TerritorySimulation:SetAttackFraction(fraction: number): number
 end
 
 function TerritorySimulation:GetOwnedCount(): number return self._ownedCount end
+function TerritorySimulation:GetOwnedCentroid(): Vector2?
+	if self._ownedCount <= 0 then return nil end
+	return Vector2.new(self._ownedSumX / self._ownedCount, self._ownedSumY / self._ownedCount)
+end
 function TerritorySimulation:GetAvailableTroops(): number return self._availableTroops end
 function TerritorySimulation:GetMaxTroops(): number return self._maxTroops end
 function TerritorySimulation:GetActiveAttackTroops(): number return self._activeAttackTroops end

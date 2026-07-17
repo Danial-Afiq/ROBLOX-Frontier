@@ -35,6 +35,35 @@ function TerritoryWorld:GetOwnerIdByIndex(index: number): number?
 	return buffer.readu8(self._owners, index)
 end
 
+function TerritoryWorld:SetOwnerIdByIndex(index: number, ownerId: number): boolean
+	if not isInteger(index) or index < 0 or index >= self._width * self._height then return false end
+	if not isInteger(ownerId) or ownerId < 0 or ownerId > 255 then return false end
+	local previousOwnerId = buffer.readu8(self._owners, index)
+	if previousOwnerId == ownerId then return false end
+	buffer.writeu8(self._owners, index, ownerId)
+	if previousOwnerId > 0 then
+		self._ownedCounts[previousOwnerId] = math.max(0, (self._ownedCounts[previousOwnerId] or 0) - 1)
+	end
+	if ownerId > 0 then self._ownedCounts[ownerId] = (self._ownedCounts[ownerId] or 0) + 1 end
+	return true
+end
+
+function TerritoryWorld:LoadSnapshot(source: buffer)
+	assert(typeof(source) == "buffer", "Snapshot must be a buffer")
+	local cellCount = self._width * self._height
+	assert(buffer.len(source) == cellCount, "Snapshot size does not match this world")
+	buffer.copy(self._owners, 0, source, 0, cellCount)
+	table.clear(self._ownedCounts)
+	for index = 0, cellCount - 1 do
+		local ownerId = buffer.readu8(self._owners, index)
+		if ownerId > 0 then self._ownedCounts[ownerId] = (self._ownedCounts[ownerId] or 0) + 1 end
+	end
+end
+
+function TerritoryWorld:GetOwnersBuffer(): buffer
+	return self._owners
+end
+
 function TerritoryWorld:IsNeutral(x: number, y: number): boolean
 	return self:GetOwnerId(x, y) == 0
 end
@@ -46,6 +75,18 @@ function TerritoryWorld:TryClaim(ownerId: number, x: number, y: number): boolean
 	if buffer.readu8(self._owners, index) ~= 0 then return false end
 	buffer.writeu8(self._owners, index, ownerId)
 	self._ownedCounts[ownerId] = (self._ownedCounts[ownerId] or 0) + 1
+	return true
+end
+
+function TerritoryWorld:TryTransfer(expectedOwnerId: number, newOwnerId: number, x: number, y: number): boolean
+	assert(isInteger(expectedOwnerId) and expectedOwnerId >= 1 and expectedOwnerId <= 255, "Invalid expected owner ID")
+	assert(isInteger(newOwnerId) and newOwnerId >= 1 and newOwnerId <= 255, "Invalid new owner ID")
+	if expectedOwnerId == newOwnerId or not self:_inBounds(x, y) then return false end
+	local index = self:_index(x, y)
+	if buffer.readu8(self._owners, index) ~= expectedOwnerId then return false end
+	buffer.writeu8(self._owners, index, newOwnerId)
+	self._ownedCounts[expectedOwnerId] = math.max(0, (self._ownedCounts[expectedOwnerId] or 0) - 1)
+	self._ownedCounts[newOwnerId] = (self._ownedCounts[newOwnerId] or 0) + 1
 	return true
 end
 

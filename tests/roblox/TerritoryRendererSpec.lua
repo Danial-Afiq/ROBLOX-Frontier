@@ -154,6 +154,75 @@ function Spec.Run()
 	assert(buffer.readu8(secondPixels, 4 * 4) == 200, "former border cell must return to fill color")
 	transitionRenderer:Destroy()
 	transitionContainer:Destroy()
+
+	local WorldRenderer = require(game.StarterPlayer.StarterPlayerScripts.WorldTerritoryRenderer)
+	local combatContainer = Instance.new("Frame")
+	local combatRenderer = assert(WorldRenderer.new({ MapContainer = combatContainer, Width = 3, Height = 1 }))
+	combatRenderer:RegisterOwner(1, Color3.fromRGB(20, 120, 220), 165, Color3.fromRGB(5, 30, 60), 225)
+	combatRenderer:RegisterOwner(2, Color3.fromRGB(220, 100, 70), 165, Color3.fromRGB(60, 20, 10), 225)
+	local combatOwners = { [0] = 1, [1] = 2, [2] = 2 }
+	local function combatOwnerAt(x, y) return combatOwners[y * 3 + x] or 0 end
+	combatRenderer:QueueClaims({ 0, 1, 2 }, combatOwnerAt)
+	combatRenderer:UpdateCombatFront({ 0 }, { 1 }, combatOwnerAt)
+	combatRenderer:FlushForTesting()
+	local combatPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
+	assert(buffer.readu8(combatPixels, 0) == 176, "attacker border uses muted red")
+	assert(buffer.readu8(combatPixels, 1) == 42 and buffer.readu8(combatPixels, 2) == 47, "attacker red is not pink")
+	assert(buffer.readu8(combatPixels, 3) == 225, "attacker border remains clearly visible")
+	assert(buffer.readu8(combatPixels, 4) == 112, "defender border uses dull red")
+	assert(buffer.readu8(combatPixels, 7) == 72, "defender border is strongly translucent")
+	combatOwners[1] = 1
+	combatRenderer:QueueClaims({ 1 }, combatOwnerAt)
+	combatRenderer:FlushForTesting()
+	local capturedPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
+	assert(buffer.readu8(capturedPixels, 0) ~= 176, "ownership changes must invalidate stale attacker styling")
+	assert(buffer.readu8(capturedPixels, 4) ~= 112, "captured cells must not retain the old defender styling")
+	combatRenderer:UpdateCombatFront({}, {}, combatOwnerAt)
+	combatRenderer:FlushForTesting()
+	local restoredPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
+	assert(buffer.readu8(restoredPixels, 0) ~= 255 and buffer.readu8(restoredPixels, 4) ~= 255, "finished combat restores ownership borders")
+	combatRenderer:Destroy()
+	combatContainer:Destroy()
+
+	-- Rendering is atomic at the 32x32 dirty-chunk level. A frame may defer
+	-- complete chunks, but it must never expose a partially painted row.
+	local budgetContainer = Instance.new("Frame")
+	local budgetRenderer = assert(WorldRenderer.new({
+		MapContainer = budgetContainer,
+		Width = 65,
+		Height = 1,
+		MaxPixelsPerFrame = 32,
+		MaxRunsPerFrame = 1,
+		MaxRenderMilliseconds = 1000,
+	}))
+	budgetRenderer:RegisterOwner(1, Color3.fromRGB(20, 120, 220), 165, Color3.fromRGB(5, 30, 60), 225)
+	budgetRenderer:RegisterOwner(2, Color3.fromRGB(220, 100, 70), 165, Color3.fromRGB(60, 20, 10), 225)
+	local budgetOwners = {}
+	local budgetIndices = {}
+	for index = 0, 64 do
+		budgetOwners[index] = 1
+		table.insert(budgetIndices, index)
+	end
+	local function budgetOwnerAt(x, y) return budgetOwners[y * 65 + x] or 0 end
+	budgetRenderer:QueueClaims(budgetIndices, budgetOwnerAt)
+	budgetRenderer:_flushOneTile()
+	local firstBudgetPixels = budgetRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(65, 1))
+	local firstFramePainted = 0
+	for index = 0, 64 do
+		if buffer.readu8(firstBudgetPixels, index * 4 + 3) > 0 then firstFramePainted += 1 end
+	end
+	assert(firstFramePainted == 32, "one frame renders exactly one complete dirty chunk")
+
+	budgetOwners[64] = 2
+	budgetRenderer:QueueClaims({ 64 }, budgetOwnerAt)
+	budgetRenderer:FlushForTesting()
+	local finalBudgetPixels = budgetRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(65, 1))
+	for index = 0, 64 do
+		assert(buffer.readu8(finalBudgetPixels, index * 4 + 3) > 0, "budgeted renderer lost a queued pixel")
+	end
+	assert(buffer.readu8(finalBudgetPixels, 64 * 4) == 60, "dirty chunks must render the latest owner style")
+	budgetRenderer:Destroy()
+	budgetContainer:Destroy()
 	print("Milestone 3 TerritoryRenderer specs passed")
 	return true
 end

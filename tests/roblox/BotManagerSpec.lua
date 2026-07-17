@@ -4,6 +4,8 @@ function Spec.Run()
 	local scripts = game.StarterPlayer.StarterPlayerScripts
 	local TerritoryWorld = require(scripts.TerritoryWorld)
 	local BotManager = require(scripts.BotManager)
+	local CombatManager = require(scripts.CombatManager)
+	local GameConfig = require(scripts.GameConfig)
 	local width, height = 240, 120
 	local world = TerritoryWorld.new(width, height)
 	assert(world:TryClaim(1, 120, 60), "player seed")
@@ -41,6 +43,19 @@ function Spec.Run()
 		Seed = 98765,
 	})
 	local bots = manager:GetBots()
+	local combat = CombatManager.new({ World = world, MapData = mapData, Seed = 44321 })
+	local playerSimulation = {
+		GetAvailableTroops = function() return GameConfig.StartingTroops end,
+		GetMaxTroops = function() return 100000 end,
+		GetActiveAttackTroops = function() return 0 end,
+		GetCombatFrontier = function() return {} end,
+		GetAdjacentEnemyOwnerIds = function() return {} end,
+	}
+	combat:RegisterOwner(1, playerSimulation, { name = "Player", isBot = false })
+	for _, bot in bots do
+		combat:RegisterOwner(bot.ownerId, bot.simulation, { name = bot.name, isBot = true })
+	end
+	manager:SetCombatManager(combat)
 	assert(#bots == 15, "exactly fifteen bots must spawn")
 	local names, ownerIds = {}, {}
 	local initialOwned = 0
@@ -48,7 +63,10 @@ function Spec.Run()
 		assert(not names[bot.name], "bot names must be unique")
 		assert(not ownerIds[bot.ownerId], "bot owner IDs must be unique")
 		names[bot.name], ownerIds[bot.ownerId] = true, true
-		assert(bot.simulation:GetAvailableTroops() == 25000, "bots use the default starting troops")
+		assert(bot.simulation:GetAvailableTroops() == GameConfig.StartingTroops, "bots use the configured starting troops")
+		assert(bot.aiProfile ~= nil, "each bot receives an individual strategic profile")
+		assert(bot.aiProfile.triggerRatio >= 0.50 and bot.aiProfile.triggerRatio <= 0.60, "bot trigger range")
+		assert(bot.aiProfile.reserveRatio >= 0.30 and bot.aiProfile.reserveRatio <= 0.40, "bot reserve range")
 		local _, saturation, value = bot.color:ToHSV()
 		assert(saturation <= 0.46 and value <= 0.78, "bot colors must stay deliberately muted")
 		assert(world:GetOwnerId(bot.spawn.X, bot.spawn.Y) == bot.ownerId, "bot owns its capital")

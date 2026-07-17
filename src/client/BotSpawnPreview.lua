@@ -75,18 +75,24 @@ function BotSpawnPreview.new(config)
 	self._mapContainer = config.MapContainer
 	self._mapData = config.MapData
 	self._random = Random.new(config.Seed or math.floor(os.clock() * 1000000) % 2147483647)
-	self._roster = BotManager.CreateRoster(
-		config.BotCount or GameConfig.BotCount,
-		self._random:NextInteger(1, 2147483646),
-		config.FirstOwnerId or GameConfig.BotFirstOwnerId
-	)
+	self._serverAuthoritative = config.Roster ~= nil
+	self._roster = {}
+	if config.Roster then
+		for _, descriptor in config.Roster do table.insert(self._roster, table.clone(descriptor)) end
+	else
+		self._roster = BotManager.CreateRoster(
+			config.BotCount or GameConfig.BotCount,
+			self._random:NextInteger(1, 2147483646),
+			config.FirstOwnerId or GameConfig.BotFirstOwnerId
+		)
+	end
 	self._markers = {}
 	self._elapsed = 0
 	self._zoom = 1
 	self._playerSpawn = nil
 	self._destroyed = false
 	for _, descriptor in self._roster do
-		descriptor.spawn = self:_findSpawn(descriptor.ordinal)
+		descriptor.spawn = descriptor.spawn or self:_findSpawn(descriptor.ordinal)
 		local marker, tooltip = makeMarker(self._mapContainer, descriptor)
 		self._markers[descriptor.ordinal] = { marker = marker, tooltip = tooltip }
 		self:_positionMarker(descriptor)
@@ -136,6 +142,7 @@ end
 function BotSpawnPreview:_step(deltaTime)
 	if self._destroyed then return end
 	self._elapsed += deltaTime
+	if self._serverAuthoritative then return end
 	if self._elapsed < GameConfig.BotPreviewMoveCheckSeconds then return end
 	self._elapsed -= GameConfig.BotPreviewMoveCheckSeconds
 	if self._random:NextNumber() <= GameConfig.BotPreviewMoveChance and #self._roster > 0 then

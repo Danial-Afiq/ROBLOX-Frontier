@@ -6,8 +6,18 @@
     "ReplicatedStorage": {
       "$className": "ReplicatedStorage",
       "$ignoreUnknownInstances": true,
+      "OpenFrontShared": {
+        "$path": "src/shared"
+      },
       "MapData": {
         "$path": "generated/roblox/ReplicatedStorage/MapData"
+      }
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "$ignoreUnknownInstances": true,
+      "OpenFrontServer": {
+        "$path": "src/server"
       }
     },
     "StarterPlayer": {

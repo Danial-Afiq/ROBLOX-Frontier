@@ -1,5 +1,6 @@
 local TerritorySimulation = require(script.Parent:WaitForChild("TerritorySimulation"))
 local GameConfig = require(script.Parent:WaitForChild("GameConfig"))
+local BotCombatAI = require(script.Parent:WaitForChild("BotCombatAI"))
 
 local BotManager = {}
 BotManager.__index = BotManager
@@ -130,6 +131,7 @@ function BotManager.new(config)
 	self._elapsed = 0
 	self._zoom = 1
 	self._destroyed = false
+	self._combatManager = nil
 	self:_spawnBots(config.PlayerSpawn)
 	return self
 end
@@ -172,7 +174,17 @@ function BotManager:_recordClaims(bot, claims)
 end
 
 function BotManager:_updateBotLabel(bot)
-	bot.troopLabel.Text = formatCompact(bot.simulation:GetAvailableTroops() + bot.simulation:GetActiveAttackTroops())
+	local combatTroops = if self._combatManager then self._combatManager:GetCommittedTroops(bot.ownerId) else 0
+	bot.troopLabel.Text = formatCompact(
+		bot.simulation:GetAvailableTroops() + bot.simulation:GetActiveAttackTroops() + combatTroops
+	)
+	local centroid = bot.simulation:GetOwnedCentroid()
+	if centroid then
+		bot.label.Position = UDim2.fromScale(
+			(centroid.X + 0.5) / self._mapData.Width,
+			(centroid.Y + 0.5) / self._mapData.Height
+		)
+	end
 	local territoryScale = math.clamp(0.43 + math.pow(math.max(bot.simulation:GetOwnedCount(), 1) / 400, 0.25) * 0.24, 0.48, 1.0)
 	local zoomScale = math.clamp(0.90 + math.log(math.max(1, self._zoom)) * 0.10, 0.90, 1.18)
 	bot.labelScale.Scale = territoryScale * zoomScale
@@ -202,6 +214,8 @@ function BotManager:_spawnBots(playerSpawn)
 			GetLandComponentId = self._mapData.GetLandComponentId,
 			CanClaimCell = function(x, y) return self._world:IsNeutral(x, y) end,
 			ClaimCell = function(x, y) return self._world:TryClaim(ownerId, x, y) end,
+			OwnerId = ownerId,
+			GetCellOwnerId = function(x, y) return self._world:GetOwnerId(x, y) end,
 			Seed = ownerId * 7919 + spawn.Y * self._mapData.Width + spawn.X,
 		})
 		simulation:SetAttackFraction(descriptor.attackFraction)
@@ -210,7 +224,8 @@ function BotManager:_spawnBots(playerSpawn)
 			ownerId = ownerId, name = name, color = color, spawn = spawn,
 			simulation = simulation, label = label, labelScale = labelScale, troopLabel = troopLabel,
 			aggression = descriptor.aggression,
-			nextThink = self._random:NextNumber(GameConfig.BotThinkMinSeconds, GameConfig.BotThinkMaxSeconds),
+			nextThink = self._random:NextInteger(GameConfig.BotAttackTickMin, GameConfig.BotAttackTickMax)
+				* TerritorySimulation.PrototypeConfig.TickIntervalSeconds,
 			sumX = 0, sumY = 0, centroidCount = 0,
 		}
 		table.insert(self._bots, bot)
@@ -222,29 +237,48 @@ function BotManager:_spawnBots(playerSpawn)
 end
 
 function BotManager:Step(deltaTime: number)
-	if self._destroyed then return end
+	if self._destroyed then return {} end
 	self._elapsed += deltaTime
+	local allClaims = {}
 	for _, bot in self._bots do
-		local wasActive = bot.simulation:IsAttackActive()
+		if self._world:GetOwnedCount(bot.ownerId) <= 0 then
+			bot.label.Visible = false
+			continue
+		end
 		local claims = bot.simulation:Step()
 		if #claims > 0 then
+			for _, index in claims do table.insert(allClaims, index) end
 			self:_recordClaims(bot, claims)
 			self._renderer:QueueClaims(claims, function(x, y) return self._world:GetOwnerId(x, y) end)
 		end
 		if self._elapsed >= bot.nextThink then
-			if bot.simulation:IsAttackActive() then
-				if self._random:NextNumber() < bot.aggression * 0.55 then
-					local target = bot.simulation:GetNeutralFrontierCell()
-					if target then bot.simulation:StartOrReinforceAttack(target.X, target.Y) end
-				end
-			elseif bot.simulation:GetAvailableTroops() >= 1000 then
+			if bot.combatAI then
+				local acted, decision = bot.combatAI:Think()
+				bot.lastDecision = decision
+				bot.lastDecisionActed = acted
+			elseif not bot.simulation:IsAttackActive() and bot.simulation:GetAvailableTroops() >= 1000 then
 				local target = bot.simulation:GetNeutralFrontierCell()
 				if target then bot.simulation:StartOrReinforceAttack(target.X, target.Y) end
 			end
-			bot.nextThink = self._elapsed + self._random:NextNumber(GameConfig.BotThinkMinSeconds, GameConfig.BotThinkMaxSeconds) / bot.aggression
-		elseif wasActive and not bot.simulation:IsAttackActive() then
-			bot.nextThink = math.min(bot.nextThink, self._elapsed + self._random:NextNumber(1.0, 3.5))
+			bot.nextThink = self._elapsed
+				+ self._random:NextInteger(GameConfig.BotAttackTickMin, GameConfig.BotAttackTickMax)
+					* TerritorySimulation.PrototypeConfig.TickIntervalSeconds
 		end
+		self:_updateBotLabel(bot)
+	end
+	return allClaims
+end
+
+function BotManager:SetCombatManager(combatManager)
+	self._combatManager = combatManager
+	for _, bot in self._bots do
+		bot.combatAI = BotCombatAI.new({
+			CombatManager = combatManager,
+			Simulation = bot.simulation,
+			OwnerId = bot.ownerId,
+			Seed = bot.ownerId * 104729 + bot.spawn.Y * self._mapData.Width + bot.spawn.X,
+		})
+		bot.aiProfile = bot.combatAI:GetProfile()
 		self:_updateBotLabel(bot)
 	end
 end
