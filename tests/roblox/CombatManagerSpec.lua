@@ -193,26 +193,34 @@ function Spec.Run()
 
 	do
 		local _, _, _, manager = makeBattle()
-		assert(manager:StartOrReinforceWithTroops(1, 2, 5000), "ratio-pressure comparison starts")
+		assert(manager:StartOrReinforceWithTroops(1, 2, 5000), "OpenFront pressure comparison starts")
 		local attack = manager._attacks[1]
 		attack.liveFrontier = 20
 		local randomState = attack.randomState
-		attack.troops = 26700
-		local evenBudget = manager:_attackBudget(attack, 26700)
+		attack.troops = 500
+		local fivePercentBudget = manager:_attackBudget(attack, 10000)
 		attack.randomState = randomState
 		attack.troops = 995000
-		local dominantBudget = manager:_attackBudget(attack, 26700)
-		assert(dominantBudget >= evenBudget * 35,
-			"a 37x troop advantage retains nearly all of its proportional capture pressure")
-		local maximumVirtualFrontier = attack.liveFrontier + GameConfig.CombatFrontierRandomBonusMax
-			+ math.min(
-				math.max(0, attack.troops / 26700 - 1) * GameConfig.CombatOverwhelmingFrontierPerRatio,
-				GameConfig.CombatOverwhelmingFrontierMax
-			)
-		assert(dominantBudget <= GameConfig.CombatAttackBudgetMax
-			* maximumVirtualFrontier
-			* GameConfig.CombatFrontierBudgetMultiplier,
-			"proportional pressure remains bounded by the configured safety ceiling")
+		local overwhelmingBudget = manager:_attackBudget(attack, 10000)
+		assert(math.abs(overwhelmingBudget - fivePercentBudget) < 0.0001,
+			"OpenFront border pressure saturates once the attack reaches five percent of defending troops")
+		attack.randomState = randomState
+		attack.troops = 10
+		local minimumBudget = manager:_attackBudget(attack, 10000)
+		assert(math.abs(minimumBudget / fivePercentBudget - 0.02) < 0.0001,
+			"very small attacks retain OpenFront's one-percent minimum pressure")
+	end
+
+	do
+		local _, _, _, manager = makeBattle()
+		local smallDefender, smallLoss, smallSpeed = manager:_territoryCombatModifiers(50000, 1000)
+		local largeDefender, largeLoss, largeSpeed = manager:_territoryCombatModifiers(200000, 300000)
+		assert(smallDefender > largeDefender,
+			"large defenders receive OpenFront's territory-size defense and speed debuff")
+		assert(smallLoss == 1 and smallSpeed == 1,
+			"attackers below the large-territory threshold receive no size modifier")
+		assert(largeLoss < 1 and largeSpeed < 1,
+			"very large attackers receive OpenFront's loss and tile-time modifiers")
 	end
 
 	do

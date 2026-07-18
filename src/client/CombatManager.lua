@@ -267,9 +267,27 @@ function CombatManager:_attackBudget(attack, defenderTroops: number): number
 	return ratioPressure * frontierWidth * GameConfig.CombatFrontierBudgetMultiplier
 end
 
+function CombatManager:_territoryCombatModifiers(attackerCells: number, defenderCells: number)
+	local sigmoid = 1 / (1 + math.exp(
+		-GameConfig.CombatDefenseDebuffDecayRate
+			* (defenderCells - GameConfig.CombatDefenseDebuffMidpoint)
+	))
+	local defenseSignal = 1 - sigmoid
+	local largeDefenderModifier = 0.7 + 0.3 * defenseSignal
+	local attackerLossModifier = 1
+	local attackerSpeedModifier = 1
+	if attackerCells > GameConfig.CombatLargeTerritoryThreshold then
+		local territoryRatio = GameConfig.CombatLargeTerritoryThreshold / attackerCells
+		attackerLossModifier = math.pow(math.sqrt(territoryRatio), GameConfig.CombatLargeAttackLossExponent)
+		attackerSpeedModifier = math.pow(territoryRatio, GameConfig.CombatLargeAttackSpeedExponent)
+	end
+	return largeDefenderModifier, attackerLossModifier, attackerSpeedModifier
+end
+
 function CombatManager:_applyTileCombat(attack, defender, terrain: number): number
 	local defenderTroops = math.max(0, defender.simulation:GetAvailableTroops())
 	local defenderCells = math.max(1, defender.simulation:GetOwnedCount())
+	local attackerCells = math.max(1, self._world:GetOwnedCount(attack.attackerId))
 	local attackerTroops = math.max(attack.troops, 1)
 	local magnitude = GameConfig.CombatTerrainMagnitude[terrain] or 80
 	local speed = GameConfig.CombatTerrainSpeed[terrain] or 16.5
@@ -278,12 +296,14 @@ function CombatManager:_applyTileCombat(attack, defender, terrain: number): numb
 	if attackerOwner and defenderOwner and not attackerOwner.isBot and defenderOwner.isBot then
 		magnitude *= GameConfig.CombatHumanVsBotDefenseMultiplier
 	end
+	local largeDefenderModifier, attackerLossModifier, attackerSpeedModifier =
+		self:_territoryCombatModifiers(attackerCells, defenderCells)
 
 	local defenderLossPerTile = defenderTroops / defenderCells
 	local currentAttackerLoss = math.clamp(defenderTroops / attackerTroops, 0.6, 2)
-		* magnitude * 0.8
+		* magnitude * 0.8 * largeDefenderModifier * attackerLossModifier
 	local alternateAttackerLoss = 1.3 * defenderLossPerTile * (magnitude / 100)
-	local attackerLoss = 0.6 * currentAttackerLoss + 0.4 * alternateAttackerLoss
+	local attackerLoss = 0.7 * currentAttackerLoss + 0.3 * alternateAttackerLoss
 	defender.simulation:RemoveDefendingTroops(defenderLossPerTile)
 	attack.troops = math.max(0, attack.troops - math.min(attack.troops, attackerLoss))
 
@@ -291,7 +311,7 @@ function CombatManager:_applyTileCombat(attack, defender, terrain: number): numb
 		defenderTroops / (5 * attackerTroops),
 		0.2,
 		1.5
-	) * speed
+	) * speed * largeDefenderModifier * attackerSpeedModifier
 end
 
 function CombatManager:_capture(attack, index: number): boolean

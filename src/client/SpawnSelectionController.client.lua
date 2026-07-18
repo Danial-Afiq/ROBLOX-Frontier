@@ -613,6 +613,29 @@ local function clampPan(candidate: Vector2): Vector2
 	)
 end
 
+local function updateRendererVisibleRegion()
+	if territoryRenderer == nil then return end
+	local viewportSize = background.AbsoluteSize
+	local mapSize = currentMapSize()
+	if viewportSize.X <= 0 or viewportSize.Y <= 0 or mapSize.X <= 0 or mapSize.Y <= 0 then return end
+	local mapTopLeft = viewportSize * 0.5 + pan - mapSize * 0.5
+	local visibleMin = Vector2.new(
+		math.clamp(-mapTopLeft.X, 0, mapSize.X),
+		math.clamp(-mapTopLeft.Y, 0, mapSize.Y)
+	)
+	local visibleMax = Vector2.new(
+		math.clamp(viewportSize.X - mapTopLeft.X, 0, mapSize.X),
+		math.clamp(viewportSize.Y - mapTopLeft.Y, 0, mapSize.Y)
+	)
+	local padding = 1
+	territoryRenderer:SetVisibleRegion(
+		math.floor(visibleMin.X / mapSize.X * mapData.Width) - padding,
+		math.floor(visibleMin.Y / mapSize.Y * mapData.Height) - padding,
+		math.ceil(visibleMax.X / mapSize.X * mapData.Width) - 1 + padding,
+		math.ceil(visibleMax.Y / mapSize.Y * mapData.Height) - 1 + padding
+	)
+end
+
 local function applyMapTransform()
 	if baseMapSize.X <= 0 or baseMapSize.Y <= 0 then
 		return
@@ -626,6 +649,8 @@ local function applyMapTransform()
 	updateTerritoryLabelScale()
 	if ownerVisuals then ownerVisuals:SetZoom(zoom) end
 	if botSpawnPreview then botSpawnPreview:SetZoom(zoom) end
+	if territoryRenderer then territoryRenderer:SetZoom(zoom) end
+	updateRendererVisibleRegion()
 end
 
 local function updateOverlayLayout()
@@ -978,7 +1003,7 @@ local function ensureRenderer(): boolean
 			Height = mapData.Height,
 			MaxPixelsPerFrame = 32768,
 			MaxRunsPerFrame = 96,
-			MaxRenderMilliseconds = 3.5,
+			MaxRenderMilliseconds = 1.8,
 		})
 	end)
 	if not callOk or rendererResult == nil then
@@ -989,6 +1014,8 @@ local function ensureRenderer(): boolean
 		return false
 	end
 	territoryRenderer = rendererResult
+	territoryRenderer:SetZoom(zoom)
+	updateRendererVisibleRegion()
 	resetDisplayWorld()
 	territoryPresentation = TerritoryPresentation.new({
 		DefaultDuration = 0.10,
@@ -1031,6 +1058,10 @@ RunService.Heartbeat:Connect(function(deltaTime)
 	gameScreen:SetAttribute(
 		"RenderPendingChunks",
 		if territoryRenderer then territoryRenderer:GetPendingChunkCount() else 0
+	)
+	gameScreen:SetAttribute(
+		"RenderDeferredChunks",
+		if territoryRenderer then territoryRenderer:GetDeferredChunkCount() else 0
 	)
 end)
 

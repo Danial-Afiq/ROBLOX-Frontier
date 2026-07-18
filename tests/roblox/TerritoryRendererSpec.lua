@@ -249,6 +249,68 @@ function Spec.Run()
 	assert(buffer.readu8(finalBudgetPixels, 64 * 4) == 60, "dirty chunks must render the latest owner style")
 	budgetRenderer:Destroy()
 	budgetContainer:Destroy()
+
+	-- High-resolution work outside the viewport stays queued until the camera
+	-- reaches it. This prevents off-screen wars from consuming the local paint
+	-- budget while preserving the authoritative ownership state.
+	local viewportContainer = Instance.new("Frame")
+	local viewportRenderer = assert(WorldRenderer.new({
+		MapContainer = viewportContainer,
+		Width = 64,
+		Height = 16,
+		MaxPixelsPerFrame = 4096,
+		MaxRunsPerFrame = 64,
+		MaxRenderMilliseconds = 1000,
+	}))
+	viewportRenderer:RegisterOwner(1, Color3.fromRGB(40, 180, 220), 165, Color3.fromRGB(12, 54, 66), 225)
+	local viewportOwners = buffer.create(64 * 16)
+	buffer.writeu8(viewportOwners, 8 * 64 + 2, 1)
+	buffer.writeu8(viewportOwners, 8 * 64 + 50, 1)
+	viewportRenderer:SetOwnershipBuffer(viewportOwners)
+	viewportRenderer:SetZoom(2)
+	viewportRenderer:SetVisibleRegion(0, 0, 15, 15)
+	viewportRenderer:QueueClaims({ 8 * 64 + 2, 8 * 64 + 50 }, function(x, y)
+		return buffer.readu8(viewportOwners, y * 64 + x)
+	end)
+	viewportRenderer:_flushOneTile()
+	local viewportPixels = viewportRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(64, 16))
+	assert(buffer.readu8(viewportPixels, (8 * 64 + 2) * 4 + 3) > 0, "visible dirty territory paints immediately")
+	assert(buffer.readu8(viewportPixels, (8 * 64 + 50) * 4 + 3) == 0, "off-screen dirty territory remains deferred")
+	assert(viewportRenderer:GetDeferredChunkCount() > 0, "off-screen work remains represented in the deferred queue")
+	viewportRenderer:SetVisibleRegion(48, 0, 63, 15)
+	viewportRenderer:_flushOneTile()
+	viewportPixels = viewportRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(64, 16))
+	assert(buffer.readu8(viewportPixels, (8 * 64 + 50) * 4 + 3) > 0, "panning promotes deferred chunks to visible priority")
+	assert(viewportRenderer:_scratchBuffer(64) == viewportRenderer:_scratchBuffer(64), "temporary pixel buffers are reused")
+	viewportRenderer:Destroy()
+	viewportContainer:Destroy()
+
+	-- Overview zoom uses the two-times downsampled image. Zooming in swaps to
+	-- the full-resolution viewport renderer without changing ownership data.
+	local lodContainer = Instance.new("Frame")
+	local lodRenderer = assert(WorldRenderer.new({ MapContainer = lodContainer, Width = 8, Height = 4 }))
+	lodRenderer:RegisterOwner(1, Color3.fromRGB(100, 210, 120), 165, Color3.fromRGB(20, 70, 30), 225)
+	local lodOwners, lodIndices = buffer.create(8 * 4), {}
+	for index = 0, 8 * 4 - 1 do
+		buffer.writeu8(lodOwners, index, 1)
+		table.insert(lodIndices, index)
+	end
+	lodRenderer:SetOwnershipBuffer(lodOwners)
+	lodRenderer:QueueClaims(lodIndices, function(x, y) return buffer.readu8(lodOwners, y * 8 + x) end)
+	assert(lodRenderer._lod ~= nil, "overview LOD image is created")
+	assert(not lodRenderer._lodOverlay.Visible and not lodRenderer._overlay.Visible, "incomplete LOD stays hidden")
+	lodRenderer:FlushForTesting()
+	assert(lodRenderer._lodOverlay.Visible and not lodRenderer._overlay.Visible, "completed overview selects the LOD overlay")
+	local lodPixels = lodRenderer._lod.editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(4, 2))
+	assert(buffer.readu8(lodPixels, 3) > 0, "LOD renderer paints authoritative ownership")
+	buffer.writeu8(lodOwners, 0, 0)
+	lodRenderer:QueueClaims({ 0 }, function(x, y) return buffer.readu8(lodOwners, y * 8 + x) end)
+	lodRenderer:SetZoom(2)
+	assert(lodRenderer._lodOverlay.Visible and not lodRenderer._overlay.Visible, "LOD remains visible while high resolution warms")
+	lodRenderer:FlushForTesting()
+	assert(not lodRenderer._lodOverlay.Visible and lodRenderer._overlay.Visible, "zooming in swaps after high-resolution warmup")
+	lodRenderer:Destroy()
+	lodContainer:Destroy()
 	print("Milestone 3 TerritoryRenderer specs passed")
 	return true
 end

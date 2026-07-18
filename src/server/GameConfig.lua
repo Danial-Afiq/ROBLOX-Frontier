@@ -21,25 +21,21 @@ return table.freeze({
 	-- while terrain and the live troop ratio determine each captured tile's cost and losses.
 	CombatRetreatSurvivorFraction = 0.75,
 	CombatTickIntervalSeconds = 0.10,
-	-- Attack pressure scales linearly with the live committed/defending troop
-	-- ratio until the safety ceiling. A 10x army therefore advances much faster
-	-- than an even fight, while the global scheduler still bounds total work.
-	CombatAttackRatioScale = 0.40,
-	CombatAttackBudgetMin = 0.02,
-	-- Preserve overwhelming advantages up to roughly 40:1. The global world
-	-- budget below remains the hard performance guard for crowded matches.
-	CombatAttackBudgetMax = 16.00,
-	-- A massive army must not be bottlenecked by a tiny geographic contact line.
-	-- Each full ratio point above even strength contributes virtual frontier
-	-- width, while captures still originate from valid connected border cells.
-	CombatOverwhelmingFrontierPerRatio = 2.00,
-	CombatOverwhelmingFrontierMax = 256,
+	-- OpenFront's attack flow is primarily border-driven. Troop advantage lowers
+	-- the per-tile time and losses, while this pressure term saturates early.
+	CombatAttackBudgetMin = 0.01,
+	CombatAttackBudgetMax = 0.50,
 	CombatFrontierBudgetMultiplier = 3,
 	CombatFrontierRandomBonusMax = 4,
 	CombatTerrainPriority = table.freeze({ [1] = 1.0, [2] = 1.5, [3] = 2.0 }),
 	CombatTerrainMagnitude = table.freeze({ [1] = 80, [2] = 100, [3] = 120 }),
 	CombatTerrainSpeed = table.freeze({ [1] = 16.5, [2] = 20.0, [3] = 25.0 }),
-	CombatHumanVsBotDefenseMultiplier = 0.70,
+	CombatHumanVsBotDefenseMultiplier = 0.80,
+	CombatDefenseDebuffMidpoint = 150000,
+	CombatDefenseDebuffDecayRate = math.log(2) / 50000,
+	CombatLargeTerritoryThreshold = 100000,
+	CombatLargeAttackLossExponent = 0.70,
+	CombatLargeAttackSpeedExponent = 0.60,
 	CombatMaxCapturesPerTick = 512,
 	-- All simultaneous attacks share this capture budget. A small per-attack
 	-- slice keeps a crowded 100-bot match fair instead of letting the first
