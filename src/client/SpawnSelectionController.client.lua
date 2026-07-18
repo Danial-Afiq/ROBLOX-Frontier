@@ -272,8 +272,10 @@ combatLabelLayer.Interactable = false
 combatLabelLayer.ZIndex = 8
 combatLabelLayer.Parent = mapContainer
 local combatFrontLabels = {}
+local COMBAT_LABEL_FOLLOW_RATE = 10
+local COMBAT_LABEL_MAX_CELLS_PER_SECOND = 240
 
-local function createCombatFrontLabel(key: string): TextLabel
+local function createCombatFrontLabel(key: string, initialPosition: Vector2)
 	local label = makeLabel("Front_" .. key:gsub("%W", "_"), combatLabelLayer)
 	label.AnchorPoint = Vector2.new(0.5, 0.5)
 	label.Size = UDim2.fromOffset(120, 32)
@@ -282,8 +284,29 @@ local function createCombatFrontLabel(key: string): TextLabel
 	label.TextStrokeColor3 = Color3.fromRGB(245, 247, 250)
 	label.TextStrokeTransparency = 0.08
 	label.ZIndex = 9
-	combatFrontLabels[key] = label
-	return label
+	label.Position = UDim2.fromScale(initialPosition.X, initialPosition.Y)
+	local item = {
+		label = label,
+		currentPosition = initialPosition,
+		targetPosition = initialPosition,
+	}
+	combatFrontLabels[key] = item
+	return item
+end
+
+local function stepCombatFrontLabels(deltaTime: number)
+	local followAlpha = 1 - math.exp(-COMBAT_LABEL_FOLLOW_RATE * math.max(0, deltaTime))
+	local maxDistance = COMBAT_LABEL_MAX_CELLS_PER_SECOND * math.max(0, deltaTime)
+	for _, item in combatFrontLabels do
+		local delta = item.targetPosition - item.currentPosition
+		local deltaCells = Vector2.new(delta.X * mapData.Width, delta.Y * mapData.Height)
+		local stepCells = deltaCells * followAlpha
+		if stepCells.Magnitude > maxDistance and maxDistance > 0 then
+			stepCells = stepCells.Unit * maxDistance
+		end
+		item.currentPosition += Vector2.new(stepCells.X / mapData.Width, stepCells.Y / mapData.Height)
+		item.label.Position = UDim2.fromScale(item.currentPosition.X, item.currentPosition.Y)
+	end
 end
 
 local function updateCombatFrontVisuals()
@@ -297,22 +320,26 @@ local function updateCombatFrontVisuals()
 	local active = {}
 	for _, engagement in visuals.engagements do
 		active[engagement.key] = true
-		local label = combatFrontLabels[engagement.key] or createCombatFrontLabel(engagement.key)
-		label.Position = UDim2.fromScale(
+		local targetPosition = Vector2.new(
 			(engagement.centerX + 0.5) / mapData.Width,
 			(engagement.centerY + 0.5) / mapData.Height
 		)
+		local item = combatFrontLabels[engagement.key] or createCombatFrontLabel(engagement.key, targetPosition)
+		item.targetPosition = targetPosition
+		local label = item.label
 		label.Text = formatCompact(engagement.troops)
 		label.TextColor3 = if engagement.isPlayerAttacker
 			then Color3.fromRGB(35, 178, 255)
 			else Color3.fromRGB(255, 62, 91)
 		label.Visible = true
 	end
-	for key, label in combatFrontLabels do
-		if not active[key] then label:Destroy() combatFrontLabels[key] = nil end
+	for key, item in combatFrontLabels do
+		if not active[key] then item.label:Destroy() combatFrontLabels[key] = nil end
 	end
 	gameScreen:SetAttribute("ActiveCombatFronts", #visuals.engagements)
 end
+
+RunService.RenderStepped:Connect(stepCombatFrontLabels)
 
 local gameHud = Instance.new("Frame")
 gameHud.Name = "StrategyHUD"

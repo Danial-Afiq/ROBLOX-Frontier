@@ -35,18 +35,18 @@ return table.freeze({
 	CombatFrontNoisePriority = 24,
 
 	-- Annexation scans and transfers are shared across ticks so bots cannot stall a frame.
-	AnnexMaxPocketCells = 8192,
-	AnnexCellBudgetPerTick = 1200,
-	AnnexTimeBudgetMilliseconds = 1.5,
-	AnnexJobSliceCells = 64,
-	AnnexMaxActiveJobs = 16,
+	AnnexMaxPocketCells = 16000,
+	AnnexCellBudgetPerTick = 500,
+	AnnexTimeBudgetMilliseconds = 0.75,
+	AnnexJobSliceCells = 32,
+	AnnexMaxActiveJobs = 8,
 	AnnexMaxQueuedCandidates = 2048,
 	-- Resolve tiny combat-created islands before ownership deltas are broadcast. The
 	-- strict per-tick work cap prevents this fast path from becoming a map scan.
-	AnnexImmediateMaxPocketCells = 64,
-	AnnexImmediateWorkCellsPerTick = 2048,
+	AnnexImmediateMaxPocketCells = 256,
+	AnnexImmediateWorkCellsPerTick = 1024,
 
-	BotCount = 10,
+	BotCount = 100,
 	-- IDs 1..128 are reserved for players; bots live in the upper half of the byte.
 	BotFirstOwnerId = 129,
 	BotSpawnMinDistance = 55,

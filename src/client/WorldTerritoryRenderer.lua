@@ -19,6 +19,11 @@ local function colorByte(value: number): number
 	return math.clamp(math.floor(value * 255 + 0.5), 0, 255)
 end
 
+local function bordersNeighbor(ownerId: number, neighborOwnerId: number): boolean
+	if neighborOwnerId == ownerId then return false end
+	return neighborOwnerId == 0 or ownerId > neighborOwnerId
+end
+
 local function destroyImages(images)
 	for _, image in images do image:Destroy() end
 end
@@ -167,14 +172,19 @@ function WorldTerritoryRenderer:_styleForCell(index)
 	if ownerId == 0 then return 0 end
 	local border = x == 0 or y == 0 or x + 1 == self._width or y + 1 == self._height
 	if not border then
+		-- Both territories used to darken their edge cell, producing a two-pixel
+		-- seam. Against another owner, only the higher stable owner ID paints the
+		-- shared edge; against unowned terrain, the territory still paints its edge.
 		if self._ownerBuffer then
-			border = buffer.readu8(self._ownerBuffer, index - 1) ~= ownerId
-				or buffer.readu8(self._ownerBuffer, index + 1) ~= ownerId
-				or buffer.readu8(self._ownerBuffer, index - self._width) ~= ownerId
-				or buffer.readu8(self._ownerBuffer, index + self._width) ~= ownerId
+			border = bordersNeighbor(ownerId, buffer.readu8(self._ownerBuffer, index - 1))
+				or bordersNeighbor(ownerId, buffer.readu8(self._ownerBuffer, index + 1))
+				or bordersNeighbor(ownerId, buffer.readu8(self._ownerBuffer, index - self._width))
+				or bordersNeighbor(ownerId, buffer.readu8(self._ownerBuffer, index + self._width))
 		else
-			border = self._getOwnerId(x - 1, y) ~= ownerId or self._getOwnerId(x + 1, y) ~= ownerId
-				or self._getOwnerId(x, y - 1) ~= ownerId or self._getOwnerId(x, y + 1) ~= ownerId
+			border = bordersNeighbor(ownerId, self._getOwnerId(x - 1, y) or 0)
+				or bordersNeighbor(ownerId, self._getOwnerId(x + 1, y) or 0)
+				or bordersNeighbor(ownerId, self._getOwnerId(x, y - 1) or 0)
+				or bordersNeighbor(ownerId, self._getOwnerId(x, y + 1) or 0)
 		end
 	end
 	return ownerId * 2 + if border then 1 else 0

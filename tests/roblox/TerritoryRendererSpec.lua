@@ -156,6 +156,26 @@ function Spec.Run()
 	transitionContainer:Destroy()
 
 	local WorldRenderer = require(game.StarterPlayer.StarterPlayerScripts.WorldTerritoryRenderer)
+	local seamContainer = Instance.new("Frame")
+	local seamRenderer = assert(WorldRenderer.new({ MapContainer = seamContainer, Width = 6, Height = 3 }))
+	seamRenderer:RegisterOwner(1, Color3.fromRGB(20, 120, 220), 165, Color3.fromRGB(5, 30, 60), 225)
+	seamRenderer:RegisterOwner(2, Color3.fromRGB(220, 100, 70), 165, Color3.fromRGB(60, 20, 10), 225)
+	local seamOwners, seamIndices = {}, {}
+	for index = 0, 17 do
+		seamOwners[index] = if index % 6 < 3 then 1 else 2
+		table.insert(seamIndices, index)
+	end
+	local function seamOwnerAt(x, y) return seamOwners[y * 6 + x] or 0 end
+	seamRenderer:QueueClaims(seamIndices, seamOwnerAt)
+	seamRenderer:FlushForTesting()
+	local seamPixels = seamRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(6, 3))
+	local leftEdgeOffset = (1 * 6 + 2) * 4
+	local rightEdgeOffset = (1 * 6 + 3) * 4
+	assert(buffer.readu8(seamPixels, leftEdgeOffset) == 20, "lower owner side of a shared seam keeps its fill color")
+	assert(buffer.readu8(seamPixels, rightEdgeOffset) == 60, "higher owner side paints the single-pixel shared seam")
+	seamRenderer:Destroy()
+	seamContainer:Destroy()
+
 	local combatContainer = Instance.new("Frame")
 	local combatRenderer = assert(WorldRenderer.new({ MapContainer = combatContainer, Width = 3, Height = 1 }))
 	combatRenderer:RegisterOwner(1, Color3.fromRGB(20, 120, 220), 165, Color3.fromRGB(5, 30, 60), 225)
