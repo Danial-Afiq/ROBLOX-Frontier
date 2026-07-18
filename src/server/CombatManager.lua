@@ -437,6 +437,24 @@ function CombatManager:CancelAttack(attackerId: number): boolean
 	return self:_finishAttack(attackerId, GameConfig.CombatRetreatSurvivorFraction)
 end
 
+-- Annexation may eliminate an owner outside the ordinary combat capture loop.
+-- Remove the defeated owner's outgoing pool and return surviving incoming
+-- pools immediately so stale combat fronts are never replicated to clients.
+function CombatManager:OnOwnerEliminated(victimId: number)
+	local attackerIds = {}
+	for attackerId in self._attacks do table.insert(attackerIds, attackerId) end
+	table.sort(attackerIds)
+	for _, attackerId in attackerIds do
+		local attack = self._attacks[attackerId]
+		if attack == nil then continue end
+		if attackerId == victimId then
+			self:_finishAttack(attackerId, 0)
+		elseif attack.targetId == victimId then
+			self:_finishAttack(attackerId, 1)
+		end
+	end
+end
+
 function CombatManager:IsAttacking(attackerId: number): boolean return self._attacks[attackerId] ~= nil end
 function CombatManager:GetCommittedTroops(attackerId: number): number
 	local attack = self._attacks[attackerId]

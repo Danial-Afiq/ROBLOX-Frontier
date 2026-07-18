@@ -48,7 +48,11 @@ assert(prepared, "Unable to prepare server terrain data: " .. tostring(prepareEr
 
 local world = TerritoryWorld.new(MapData.Width, MapData.Height)
 local combat = CombatManager.new({ World = world, MapData = MapData, Seed = os.time() })
-local annexation = TerritoryAnnexation.new({ World = world, MapData = MapData })
+local annexation = TerritoryAnnexation.new({
+	World = world,
+	MapData = MapData,
+	CombatManager = combat,
+})
 
 local owners = {}
 local ownerOrder = {}
@@ -561,6 +565,13 @@ commandRemote.OnServerEvent:Connect(function(player, action, payload)
 			gameSpeed, ok = payload.speed, true
 			stateRemote:FireAllClients(NetworkProtocol.State.MatchState, matchState())
 		end
+	elseif action == NetworkProtocol.Intent.DebugAddTroops then
+		if not RunService:IsStudio() or not GameConfig.DeveloperCheatsEnabled then
+			reason = "Developer cheats are disabled"
+		else
+			ok = owner.simulation:DebugGrantAvailableTroops(GameConfig.DeveloperTroopGrant) > 0
+			reason = if ok then nil else "Unable to grant troops"
+		end
 	end
 	fireIntentResult(player, action, ok, reason)
 end)
@@ -630,7 +641,14 @@ end
 
 local function simulationStep()
 	simulationTick += 1
+	world:SetCurrentTick(simulationTick)
 	local changed = {}
+	-- OpenFront evaluates each owner's disconnected border clusters before the
+	-- current tick's expansion and combat executions. This ordering matters: if
+	-- an attacker closes a neutral gap later in this tick, that surrounding
+	-- change must not retroactively wake a victim whose own tiles did not change.
+	local annexed = annexation:Step(simulationTick)
+	for _, index in annexed do table.insert(changed, index) end
 	local remainingWork = GameConfig.GlobalTerritoryWorkPerTick
 	local neutralBudget = math.min(GameConfig.NeutralGlobalCapturesPerTick, remainingWork)
 	local ownerCount = #ownerOrder
@@ -676,21 +694,6 @@ local function simulationStep()
 	local combatChanged = combat:Step(combatBudget)
 	remainingWork -= #combatChanged
 	for _, index in combatChanged do table.insert(changed, index) end
-	if #combatChanged > 0 and remainingWork > 0 then
-		local immediateAnnexed, immediateWork = annexation:ResolveMicroPocketsAround(
-			combatChanged,
-			GameConfig.AnnexImmediateMaxPocketCells,
-			math.min(GameConfig.AnnexImmediateWorkCellsPerTick, remainingWork)
-		)
-		remainingWork -= immediateWork
-		for _, index in immediateAnnexed do table.insert(changed, index) end
-	end
-	if #changed > 0 then annexation:QueueChanges(changed) end
-	local annexed = {}
-	if remainingWork > 0 then
-		annexed = annexation:Step(math.min(GameConfig.AnnexCellBudgetPerTick, remainingWork), true)
-	end
-	for _, index in annexed do table.insert(changed, index) end
 	addChanges(changed)
 end
 

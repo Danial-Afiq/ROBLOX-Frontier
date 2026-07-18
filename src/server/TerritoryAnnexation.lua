@@ -3,447 +3,407 @@ local GameConfig = require(script.Parent:WaitForChild("GameConfig"))
 local TerritoryAnnexation = {}
 TerritoryAnnexation.__index = TerritoryAnnexation
 
-local PHASE_SCAN = 1
-local PHASE_VALIDATE = 2
-local PHASE_ANNEX = 3
-
-local DIRECTIONS = {
-	Vector2.new(-1, 0),
-	Vector2.new(1, 0),
-	Vector2.new(0, -1),
-	Vector2.new(0, 1),
+local DIRECTIONS_4 = {
+	{ -1, 0 },
+	{ 1, 0 },
+	{ 0, -1 },
+	{ 0, 1 },
 }
 
 local function isOwnerId(value: any): boolean
 	return type(value) == "number" and value % 1 == 0 and value >= 1 and value <= 255
 end
 
+local function containsBox(outer, inner): boolean
+	return outer.minX <= inner.minX and outer.minY <= inner.minY
+		and outer.maxX >= inner.maxX and outer.maxY >= inner.maxY
+end
+
 function TerritoryAnnexation.new(config)
 	assert(type(config) == "table", "TerritoryAnnexation config must be a table")
 	assert(config.World, "World is required")
 	assert(config.MapData, "MapData is required")
+	local width, height = config.MapData.Width, config.MapData.Height
 	local self = setmetatable({}, TerritoryAnnexation)
 	self._world = config.World
 	self._mapData = config.MapData
-	self._width = config.MapData.Width
-	self._height = config.MapData.Height
-	self._owners = {}
-	self._maxPocketCells = config.MaxPocketCells or GameConfig.AnnexMaxPocketCells
-	self._cellBudget = config.CellBudgetPerStep or GameConfig.AnnexCellBudgetPerTick
+	self._combatManager = config.CombatManager
+	self._isFriendly = config.IsFriendly or function() return false end
+	self._width = width
+	self._height = height
+	self._cellCount = width * height
+	self._intervalTicks = config.ClusterIntervalTicks or GameConfig.AnnexClusterIntervalTicks
+	self._tinyOwnerThreshold = config.TinyOwnerThreshold or GameConfig.AnnexTinyOwnerThreshold
+	self._maxOwnerChecksPerTick = config.MaxOwnerChecksPerTick or GameConfig.AnnexMaxOwnerChecksPerTick
 	self._timeBudgetSeconds = (config.TimeBudgetMilliseconds or GameConfig.AnnexTimeBudgetMilliseconds) / 1000
-	self._jobSliceCells = config.JobSliceCells or GameConfig.AnnexJobSliceCells
-	self._maxActiveJobs = config.MaxActiveJobs or GameConfig.AnnexMaxActiveJobs
-	self._maxQueuedCandidates = config.MaxQueuedCandidates or GameConfig.AnnexMaxQueuedCandidates
-	self._immediateMaxPocketCells = config.ImmediateMaxPocketCells
-		or GameConfig.AnnexImmediateMaxPocketCells
-	self._immediateWorkCells = config.ImmediateWorkCellsPerTick
-		or GameConfig.AnnexImmediateWorkCellsPerTick
-	self._candidateQueue = {}
-	self._candidateHead = 1
-	self._queuedCandidateCount = 0
-	self._queuedSeeds = {}
-	self._activeJobs = {}
-	self._roundRobinIndex = 1
-	self._lastWorkCount = 0
+	self._slowCheckSeconds = (config.SlowCheckWarningMilliseconds or GameConfig.AnnexSlowCheckWarningMilliseconds) / 1000
+	self._owners = {}
+	self._ownerOrder = {}
+	self._ownerCursor = 1
+	-- OpenFront-style shared traversal scratch. Generation stamps avoid clearing
+	-- a full-map visited buffer before every player's cluster calculation.
+	self._visited = buffer.create(self._cellCount * 4)
+	self._generation = 0
+	self._stack = {}
+	self._lastScannedOwners = 0
+	self._lastVisitedBorderTiles = 0
+	self._lastTransferredCells = 0
 	return self
 end
 
 function TerritoryAnnexation:RegisterOwner(ownerId: number, simulation)
 	assert(isOwnerId(ownerId), "Owner ID must be an integer from 1 to 255")
 	assert(simulation ~= nil, "Owner simulation is required")
-	self._owners[ownerId] = simulation
+	if self._owners[ownerId] == nil then
+		table.insert(self._ownerOrder, ownerId)
+		table.sort(self._ownerOrder)
+	end
+	self._owners[ownerId] = {
+		simulation = simulation,
+		-- Numeric owner IDs provide a deterministic equivalent of OpenFront's
+		-- hashed per-player phase offset.
+		lastCalc = self._world:GetCurrentTick() + (ownerId % self._intervalTicks),
+	}
 end
 
 function TerritoryAnnexation:_inBounds(x: number, y: number): boolean
 	return x >= 0 and x < self._width and y >= 0 and y < self._height
 end
 
-function TerritoryAnnexation:_isLand(x: number, y: number): boolean
-	local terrain = self._mapData.GetTerrainType(x, y)
-	return terrain ~= nil and terrain >= 1 and terrain <= 3
-end
-
-function TerritoryAnnexation:_ownedNeighborCount(ownerId: number, x: number, y: number): number
-	local count = 0
-	for _, direction in DIRECTIONS do
-		if self._world:GetOwnerId(x + direction.X, y + direction.Y) == ownerId then count += 1 end
+function TerritoryAnnexation:_nextGeneration(): number
+	if self._generation >= 0xFFFFFFFF then
+		buffer.fill(self._visited, 0)
+		self._generation = 1
+	else
+		self._generation += 1
 	end
-	return count
+	return self._generation
 end
 
-function TerritoryAnnexation:_isSeedActive(ownerId: number, startIndex: number): boolean
-	for _, job in self._activeJobs do
-		if job.ownerId == ownerId and job.visited[startIndex] then return true end
+function TerritoryAnnexation:_isVisited(index: number, generation: number): boolean
+	return buffer.readu32(self._visited, index * 4) == generation
+end
+
+function TerritoryAnnexation:_markVisited(index: number, generation: number)
+	buffer.writeu32(self._visited, index * 4, generation)
+end
+
+function TerritoryAnnexation:_isOnMapEdge(index: number): boolean
+	local x = index % self._width
+	local y = math.floor(index / self._width)
+	return x == 0 or x == self._width - 1 or y == 0 or y == self._height - 1
+end
+
+-- Our runtime terrain data does not distinguish oceans from lakes. Until naval
+-- mechanics exist, all static water adjacency receives OpenFront's shoreline
+-- protection.
+function TerritoryAnnexation:_isShore(index: number): boolean
+	local x = index % self._width
+	local y = math.floor(index / self._width)
+	local terrain = self._mapData.GetTerrainType(x, y)
+	if terrain == nil or terrain < 1 or terrain > 3 then return false end
+	for _, direction in DIRECTIONS_4 do
+		local nx, ny = x + direction[1], y + direction[2]
+		if self:_inBounds(nx, ny) and self._mapData.GetTerrainType(nx, ny) == 0 then return true end
 	end
 	return false
 end
 
-function TerritoryAnnexation:_queueCandidate(ownerId: number, startIndex: number): boolean
-	local ownerSeeds = self._queuedSeeds[ownerId]
-	if ownerSeeds == nil then
-		ownerSeeds = {}
-		self._queuedSeeds[ownerId] = ownerSeeds
+function TerritoryAnnexation:_boundingBox(tiles)
+	local minX, minY = math.huge, math.huge
+	local maxX, maxY = -math.huge, -math.huge
+	for _, index in tiles do
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		minX, minY = math.min(minX, x), math.min(minY, y)
+		maxX, maxY = math.max(maxX, x), math.max(maxY, y)
 	end
-	if ownerSeeds[startIndex] or self:_isSeedActive(ownerId, startIndex) then return false end
-	if self._queuedCandidateCount >= self._maxQueuedCandidates then return false end
-	ownerSeeds[startIndex] = true
-	self._queuedCandidateCount += 1
-	table.insert(self._candidateQueue, { ownerId = ownerId, startIndex = startIndex })
-	return true
+	return { minX = minX, minY = minY, maxX = maxX, maxY = maxY }
 end
 
-function TerritoryAnnexation:QueueChanges(changedIndices): number
-	local unique = {}
-	for _, index in changedIndices do
-		if type(index) == "number" and index % 1 == 0 and index >= 0 and index < self._width * self._height then
-			unique[index] = true
-		end
-	end
-	local sorted = {}
-	for index in unique do table.insert(sorted, index) end
-	table.sort(sorted)
-
-	local enqueued = 0
-	for _, changedIndex in sorted do
-		local surroundingOwnerId = self._world:GetOwnerIdByIndex(changedIndex)
-		if not isOwnerId(surroundingOwnerId) or self._owners[surroundingOwnerId] == nil then continue end
-		local x, y = changedIndex % self._width, math.floor(changedIndex / self._width)
-		-- A new orthogonal cell can only close a pocket when it joins at least two sides.
-		if self:_ownedNeighborCount(surroundingOwnerId, x, y) < 2 then continue end
-		for _, direction in DIRECTIONS do
-			local nx, ny = x + direction.X, y + direction.Y
-			if self:_inBounds(nx, ny) and self:_isLand(nx, ny)
-				and self._world:GetOwnerId(nx, ny) ~= surroundingOwnerId then
-				if self:_queueCandidate(surroundingOwnerId, ny * self._width + nx) then enqueued += 1 end
+function TerritoryAnnexation:_calculateClusters(ownerId: number)
+	local borderSet = self._world:GetBorderSet(ownerId)
+	if self._world:GetBorderCount(ownerId) == 0 then return {} end
+	local generation = self:_nextGeneration()
+	local clusters = {}
+	for startIndex in borderSet do
+		if self:_isVisited(startIndex, generation) then continue end
+		local cluster = {}
+		local minIndex = startIndex
+		table.clear(self._stack)
+		self:_markVisited(startIndex, generation)
+		table.insert(self._stack, startIndex)
+		while #self._stack > 0 do
+			local index = table.remove(self._stack)
+			table.insert(cluster, index)
+			minIndex = math.min(minIndex, index)
+			local x = index % self._width
+			local y = math.floor(index / self._width)
+			for dy = -1, 1 do
+				for dx = -1, 1 do
+					if dx == 0 and dy == 0 then continue end
+					local nx, ny = x + dx, y + dy
+					if self:_inBounds(nx, ny) then
+						local neighborIndex = ny * self._width + nx
+						if borderSet[neighborIndex] and not self:_isVisited(neighborIndex, generation) then
+							self:_markVisited(neighborIndex, generation)
+							table.insert(self._stack, neighborIndex)
+						end
+					end
+				end
 			end
 		end
+		cluster.minIndex = minIndex
+		table.insert(clusters, cluster)
 	end
-	return enqueued
+	return clusters
 end
 
-function TerritoryAnnexation:_newJob(candidate)
-	if self._owners[candidate.ownerId] == nil then return nil end
-	local x, y = candidate.startIndex % self._width, math.floor(candidate.startIndex / self._width)
-	if not self:_isLand(x, y) or self._world:GetOwnerIdByIndex(candidate.startIndex) == candidate.ownerId then
-		return nil
+function TerritoryAnnexation:_surroundedBySamePlayer(ownerId: number, cluster, clusterBox): number?
+	local enemies = {}
+	local enemyCount = 0
+	local minX, minY = math.huge, math.huge
+	local maxX, maxY = -math.huge, -math.huge
+	for _, index in cluster do
+		if self:_isShore(index) or self:_isOnMapEdge(index) then return nil end
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		for _, direction in DIRECTIONS_4 do
+			local nx, ny = x + direction[1], y + direction[2]
+			local neighborOwnerId = self._world:GetOwnerId(nx, ny)
+			if neighborOwnerId == 0 then return nil end
+			if neighborOwnerId ~= ownerId then
+				if not enemies[neighborOwnerId] then
+					enemies[neighborOwnerId] = true
+					enemyCount += 1
+				end
+				minX, minY = math.min(minX, nx), math.min(minY, ny)
+				maxX, maxY = math.max(maxX, nx), math.max(maxY, ny)
+			end
+		end
+		if enemyCount ~= 1 then return nil end
 	end
-	return {
-		ownerId = candidate.ownerId,
-		phase = PHASE_SCAN,
-		queue = { candidate.startIndex },
-		queueHead = 1,
-		visited = { [candidate.startIndex] = true },
-		region = {},
-		validationCursor = 1,
-		annexCursor = 1,
-	}
-end
-
-function TerritoryAnnexation:_popCandidate()
-	while self._candidateHead <= #self._candidateQueue do
-		local candidate = self._candidateQueue[self._candidateHead]
-		self._candidateHead += 1
-		self._queuedCandidateCount = math.max(0, self._queuedCandidateCount - 1)
-		local ownerSeeds = self._queuedSeeds[candidate.ownerId]
-		if ownerSeeds then ownerSeeds[candidate.startIndex] = nil end
-		if not self:_isSeedActive(candidate.ownerId, candidate.startIndex) then return candidate end
-	end
-	self._candidateQueue = {}
-	self._candidateHead = 1
+	if enemyCount ~= 1 then return nil end
+	local surroundingOwnerId = next(enemies)
+	local enemyBox = { minX = minX, minY = minY, maxX = maxX, maxY = maxY }
+	if containsBox(enemyBox, clusterBox) then return surroundingOwnerId end
 	return nil
 end
 
-function TerritoryAnnexation:_compactCandidateQueue()
-	if self._candidateHead <= 1024 or self._candidateHead <= #self._candidateQueue / 2 then return end
-	local compacted = {}
-	for index = self._candidateHead, #self._candidateQueue do
-		table.insert(compacted, self._candidateQueue[index])
-	end
-	self._candidateQueue = compacted
-	self._candidateHead = 1
-end
-
-function TerritoryAnnexation:_activateJobs()
-	while #self._activeJobs < self._maxActiveJobs do
-		local candidate = self:_popCandidate()
-		if candidate == nil then break end
-		local job = self:_newJob(candidate)
-		if job then table.insert(self._activeJobs, job) end
-	end
-end
-
-function TerritoryAnnexation:_scanOne(job): boolean
-	if job.queueHead > #job.queue then
-		if #job.region == 0 then return true end
-		job.phase = PHASE_VALIDATE
-		return false
-	end
-	local index = job.queue[job.queueHead]
-	job.queueHead += 1
-	local x, y = index % self._width, math.floor(index / self._width)
-	if self._world:GetOwnerIdByIndex(index) == job.ownerId then return false end
-	if not self:_isLand(x, y) then return true end
-	table.insert(job.region, index)
-	if #job.region > self._maxPocketCells then return true end
-
-	for _, direction in DIRECTIONS do
-		local nx, ny = x + direction.X, y + direction.Y
-		if not self:_inBounds(nx, ny) or not self:_isLand(nx, ny) then
-			-- Like OpenFront, shore- and map-edge-connected land is never auto-annexed.
-			return true
-		end
-		if self._world:GetOwnerId(nx, ny) ~= job.ownerId then
-			local neighborIndex = ny * self._width + nx
-			if not job.visited[neighborIndex] then
-				job.visited[neighborIndex] = true
-				table.insert(job.queue, neighborIndex)
+function TerritoryAnnexation:_isSurrounded(ownerId: number, cluster): boolean
+	local hasEnemy = false
+	local minX, minY = math.huge, math.huge
+	local maxX, maxY = -math.huge, -math.huge
+	for _, index in cluster do
+		if self:_isShore(index) or self:_isOnMapEdge(index) then return false end
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		for _, direction in DIRECTIONS_4 do
+			local nx, ny = x + direction[1], y + direction[2]
+			local neighborOwnerId = self._world:GetOwnerId(nx, ny)
+			if neighborOwnerId ~= nil and neighborOwnerId ~= 0 and neighborOwnerId ~= ownerId then
+				hasEnemy = true
+				minX, minY = math.min(minX, nx), math.min(minY, ny)
+				maxX, maxY = math.max(maxX, nx), math.max(maxY, ny)
 			end
 		end
 	end
-	return false
+	if not hasEnemy then return false end
+	local clusterBox = self:_boundingBox(cluster)
+	local enemyBox = { minX = minX, minY = minY, maxX = maxX, maxY = maxY }
+	return containsBox(enemyBox, clusterBox)
 end
 
-function TerritoryAnnexation:_validateOne(job): boolean
-	if job.validationCursor > #job.region then
-		job.phase = PHASE_ANNEX
-		return false
-	end
-	local index = job.region[job.validationCursor]
-	job.validationCursor += 1
-	if self._world:GetOwnerIdByIndex(index) == job.ownerId then return false end
-	local x, y = index % self._width, math.floor(index / self._width)
-	if not self:_isLand(x, y) then return true end
-	for _, direction in DIRECTIONS do
-		local nx, ny = x + direction.X, y + direction.Y
-		if not self:_inBounds(nx, ny) or not self:_isLand(nx, ny) then return true end
-		if self._world:GetOwnerId(nx, ny) ~= job.ownerId then
-			local neighborIndex = ny * self._width + nx
-			if not job.visited[neighborIndex] then return true end
+function TerritoryAnnexation:_getCapturingOwner(ownerId: number, cluster): number?
+	local neighborCounts = {}
+	for _, index in cluster do
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		for _, direction in DIRECTIONS_4 do
+			local neighborOwnerId = self._world:GetOwnerId(x + direction[1], y + direction[2])
+			if neighborOwnerId ~= nil and neighborOwnerId ~= 0 and neighborOwnerId ~= ownerId
+				and self._owners[neighborOwnerId] ~= nil
+				and not self._isFriendly(neighborOwnerId, ownerId) then
+				neighborCounts[neighborOwnerId] = (neighborCounts[neighborOwnerId] or 0) + 1
+			end
 		end
 	end
-	return false
+	if next(neighborCounts) == nil then return nil end
+
+	if self._combatManager ~= nil then
+		for _, incoming in self._combatManager:GetIncomingAttackers(ownerId) do
+			if neighborCounts[incoming.ownerId] ~= nil then return incoming.ownerId end
+		end
+	end
+
+	local bestOwnerId = nil
+	local bestCount = -1
+	for neighborOwnerId, count in neighborCounts do
+		if count > bestCount or (count == bestCount and (bestOwnerId == nil or neighborOwnerId < bestOwnerId)) then
+			bestOwnerId = neighborOwnerId
+			bestCount = count
+		end
+	end
+	return bestOwnerId
 end
 
-function TerritoryAnnexation:_annexOne(job, annexed): boolean
-	if job.annexCursor > #job.region then return true end
-	local index = job.region[job.annexCursor]
-	job.annexCursor += 1
-	local currentOwnerId = self._world:GetOwnerIdByIndex(index)
-	if currentOwnerId == job.ownerId then return false end
-	local x, y = index % self._width, math.floor(index / self._width)
-	local transferred = false
-	if currentOwnerId == 0 then
-		transferred = self._world:TryClaim(job.ownerId, x, y)
-	elseif currentOwnerId ~= nil then
-		transferred = self._world:TryTransfer(currentOwnerId, job.ownerId, x, y)
-		if transferred then
-			local previousSimulation = self._owners[currentOwnerId]
-			if previousSimulation then previousSimulation:LoseConqueredCell(x, y) end
-		end
-	end
-	if transferred then
-		local simulation = self._owners[job.ownerId]
-		if simulation then simulation:GainConqueredCell(x, y) end
-		table.insert(annexed, index)
-	end
-	return false
-end
-
-function TerritoryAnnexation:_transferRegion(ownerId: number, region, annexed)
-	local simulation = self._owners[ownerId]
-	if simulation == nil then return end
-	for _, index in region do
-		local currentOwnerId = self._world:GetOwnerIdByIndex(index)
-		if currentOwnerId == ownerId then continue end
-		local x, y = index % self._width, math.floor(index / self._width)
-		local transferred = false
-		if currentOwnerId == 0 then
-			transferred = self._world:TryClaim(ownerId, x, y)
-		elseif currentOwnerId ~= nil then
-			transferred = self._world:TryTransfer(currentOwnerId, ownerId, x, y)
-			if transferred then
-				local previousSimulation = self._owners[currentOwnerId]
-				if previousSimulation then previousSimulation:LoseConqueredCell(x, y) end
-			end
-		end
-		if transferred then
-			simulation:GainConqueredCell(x, y)
-			table.insert(annexed, index)
-		end
-	end
-end
-
--- Combat can close one-to-few-cell pockets faster than the incremental annexation
--- queue can scan them. Resolve only small, nearby, unquestionably enclosed regions
--- synchronously so clients never receive transient enemy speckles. Large or open
--- regions remain on the normal budgeted path.
-function TerritoryAnnexation:ResolveMicroPocketsAround(
-	changedIndices,
-	maxPocketCells: number?,
-	workBudget: number?
-): ({ number }, number)
-	local pocketLimit = math.max(1, math.floor(maxPocketCells or self._immediateMaxPocketCells))
-	local remainingWork = math.max(1, math.floor(workBudget or self._immediateWorkCells))
-	local cellCount = self._width * self._height
-	local candidateSet = {}
-	local candidates = {}
-
-	for _, changedIndex in changedIndices do
-		if type(changedIndex) ~= "number" or changedIndex % 1 ~= 0
-			or changedIndex < 0 or changedIndex >= cellCount then
-			continue
-		end
-		local ownerId = self._world:GetOwnerIdByIndex(changedIndex)
-		if not isOwnerId(ownerId) or self._owners[ownerId] == nil then continue end
-		local x, y = changedIndex % self._width, math.floor(changedIndex / self._width)
-		for _, direction in DIRECTIONS do
-			local nx, ny = x + direction.X, y + direction.Y
-			if not self:_inBounds(nx, ny) or not self:_isLand(nx, ny) then continue end
-			local index = ny * self._width + nx
-			if self._world:GetOwnerIdByIndex(index) == ownerId then continue end
-			local key = ownerId * cellCount + index
-			if not candidateSet[key] then
-				candidateSet[key] = true
-				table.insert(candidates, { ownerId = ownerId, index = index, key = key })
-			end
-		end
-	end
-	table.sort(candidates, function(a, b) return a.key < b.key end)
-
-	local checkedByOwner = {}
-	local annexed = {}
-	local used = 0
-	for _, candidate in candidates do
-		if remainingWork <= 0 then break end
-		local ownerId = candidate.ownerId
-		local checked = checkedByOwner[ownerId]
-		if checked == nil then
-			checked = {}
-			checkedByOwner[ownerId] = checked
-		end
-		if checked[candidate.index] or self._world:GetOwnerIdByIndex(candidate.index) == ownerId then
-			continue
-		end
-
-		local queue = { candidate.index }
-		local queueHead = 1
-		local visited = { [candidate.index] = true }
-		local region = {}
-		local enclosed = true
-		while queueHead <= #queue do
-			if remainingWork <= 0 then
-				enclosed = false
-				break
-			end
-			local index = queue[queueHead]
-			queueHead += 1
-			remainingWork -= 1
-			used += 1
-			checked[index] = true
-			if self._world:GetOwnerIdByIndex(index) == ownerId then continue end
-			local x, y = index % self._width, math.floor(index / self._width)
-			if not self:_isLand(x, y) then
-				enclosed = false
-				break
-			end
-			table.insert(region, index)
-			if #region > pocketLimit then
-				enclosed = false
-				break
-			end
-			for _, direction in DIRECTIONS do
-				local nx, ny = x + direction.X, y + direction.Y
-				if not self:_inBounds(nx, ny) or not self:_isLand(nx, ny) then
-					enclosed = false
-					break
-				end
+function TerritoryAnnexation:_floodOwnerComponent(ownerId: number, startIndex: number)
+	if self._world:GetOwnerIdByIndex(startIndex) ~= ownerId then return {} end
+	local generation = self:_nextGeneration()
+	local result = {}
+	table.clear(self._stack)
+	self:_markVisited(startIndex, generation)
+	table.insert(self._stack, startIndex)
+	while #self._stack > 0 do
+		local index = table.remove(self._stack)
+		table.insert(result, index)
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		for _, direction in DIRECTIONS_4 do
+			local nx, ny = x + direction[1], y + direction[2]
+			if self:_inBounds(nx, ny) then
 				local neighborIndex = ny * self._width + nx
-				if self._world:GetOwnerIdByIndex(neighborIndex) ~= ownerId
-					and not visited[neighborIndex] then
-					visited[neighborIndex] = true
-					table.insert(queue, neighborIndex)
+				if not self:_isVisited(neighborIndex, generation)
+					and self._world:GetOwnerIdByIndex(neighborIndex) == ownerId then
+					self:_markVisited(neighborIndex, generation)
+					table.insert(self._stack, neighborIndex)
 				end
 			end
-			if not enclosed then break end
-		end
-
-		if enclosed and queueHead > #queue and #region > 0 then
-			self:_transferRegion(ownerId, region, annexed)
 		end
 	end
-	table.sort(annexed)
-	return annexed, used
+	return result
 end
 
-function TerritoryAnnexation:_advanceJob(job, budget: number, annexed): (number, boolean)
-	local used = 0
-	while used < budget do
-		local complete
-		if job.phase == PHASE_SCAN then
-			complete = self:_scanOne(job)
-		elseif job.phase == PHASE_VALIDATE then
-			complete = self:_validateOne(job)
-		else
-			complete = self:_annexOne(job, annexed)
+local function applySimulationLoss(simulation, indices, width)
+	if simulation.LoseConqueredCells then return simulation:LoseConqueredCells(indices) end
+	local changed = 0
+	for _, index in indices do
+		if simulation:LoseConqueredCell(index % width, math.floor(index / width)) then changed += 1 end
+	end
+	return changed
+end
+
+local function applySimulationGain(simulation, indices, width)
+	if simulation.GainConqueredCells then return simulation:GainConqueredCells(indices) end
+	local changed = 0
+	for _, index in indices do
+		if simulation:GainConqueredCell(index % width, math.floor(index / width)) then changed += 1 end
+	end
+	return changed
+end
+
+function TerritoryAnnexation:_removeCluster(ownerId: number, cluster)
+	for _, index in cluster do
+		if self._world:GetOwnerIdByIndex(index) ~= ownerId then return {} end
+	end
+	local capturingOwnerId = self:_getCapturingOwner(ownerId, cluster)
+	if capturingOwnerId == nil then return {} end
+	local firstIndex = cluster[1]
+	if firstIndex == nil then return {} end
+	local component = self:_floodOwnerComponent(ownerId, firstIndex)
+	if #component == 0 or not self._world:TransferComponent(ownerId, capturingOwnerId, component) then return {} end
+
+	applySimulationLoss(self._owners[ownerId].simulation, component, self._width)
+	applySimulationGain(self._owners[capturingOwnerId].simulation, component, self._width)
+	if self._world:GetOwnedCount(ownerId) == 0 and self._combatManager ~= nil then
+		self._combatManager:OnOwnerEliminated(ownerId)
+	end
+	return component
+end
+
+function TerritoryAnnexation:EvaluateOwner(ownerId: number)
+	if self._owners[ownerId] == nil or self._world:GetOwnedCount(ownerId) == 0 then return {} end
+	local clusters = self:_calculateClusters(ownerId)
+	if #clusters == 0 then return {} end
+
+	local largestIndex = 1
+	for index = 2, #clusters do
+		local candidate, current = clusters[index], clusters[largestIndex]
+		if #candidate > #current or (#candidate == #current and candidate.minIndex < current.minIndex) then
+			largestIndex = index
 		end
-		used += 1
-		if complete then return used, true end
 	end
-	return used, false
-end
 
-function TerritoryAnnexation:Step(cellBudget: number?, respectTimeBudget: boolean?): ({ number }, number)
-	local budget = math.max(1, math.floor(cellBudget or self._cellBudget))
-	local useTimeBudget = cellBudget == nil or respectTimeBudget == true
-	local deadline = os.clock() + self._timeBudgetSeconds
-	local annexed = {}
-	local used = 0
-	debug.profilebegin("TerritoryAnnexationStep")
-	self:_activateJobs()
-	while used < budget and #self._activeJobs > 0
-		and (not useTimeBudget or used == 0 or os.clock() < deadline) do
-		if self._roundRobinIndex > #self._activeJobs then self._roundRobinIndex = 1 end
-		local job = self._activeJobs[self._roundRobinIndex]
-		local slice = math.min(self._jobSliceCells, budget - used)
-		local jobUsed, complete = self:_advanceJob(job, slice, annexed)
-		used += jobUsed
-		if complete then
-			table.remove(self._activeJobs, self._roundRobinIndex)
-			self:_activateJobs()
-		else
-			self._roundRobinIndex += 1
+	local changed = {}
+	local largestCluster = clusters[largestIndex]
+	local surroundingOwnerId = self:_surroundedBySamePlayer(
+		ownerId,
+		largestCluster,
+		self:_boundingBox(largestCluster)
+	)
+	if surroundingOwnerId ~= nil and not self._isFriendly(surroundingOwnerId, ownerId) then
+		for _, index in self:_removeCluster(ownerId, largestCluster) do table.insert(changed, index) end
+	end
+
+	for index, cluster in clusters do
+		if index == largestIndex then continue end
+		if self:_isSurrounded(ownerId, cluster) then
+			for _, changedIndex in self:_removeCluster(ownerId, cluster) do
+				table.insert(changed, changedIndex)
+			end
 		end
 	end
-	self:_compactCandidateQueue()
-	debug.profileend()
-	self._lastWorkCount = used
-	if #annexed > 0 then self:QueueChanges(annexed) end
-	table.sort(annexed)
-	return annexed, used
+	table.sort(changed)
+	return changed
 end
 
-function TerritoryAnnexation:HasPendingWork(): boolean
-	return #self._activeJobs > 0 or self._queuedCandidateCount > 0
-end
+function TerritoryAnnexation:Step(tick: number)
+	assert(type(tick) == "number" and tick % 1 == 0 and tick >= 0, "Tick must be a non-negative integer")
+	self._world:SetCurrentTick(tick)
+	self._lastScannedOwners = 0
+	self._lastVisitedBorderTiles = 0
+	self._lastTransferredCells = 0
+	local changed = {}
+	local ownerCount = #self._ownerOrder
+	if ownerCount == 0 then return changed end
+	local startedAt = os.clock()
+	local inspected = 0
+	local ordinal = ((self._ownerCursor - 1) % ownerCount) + 1
 
-function TerritoryAnnexation:GetPendingJobCount(): number
-	return #self._activeJobs + self._queuedCandidateCount
-end
-
-function TerritoryAnnexation:GetLastWorkCount(): number return self._lastWorkCount end
-
--- Test/build compatibility helper. Runtime code must use QueueChanges plus budgeted Step.
-function TerritoryAnnexation:ResolveAround(changedIndices): { number }
-	self:QueueChanges(changedIndices)
-	local annexed = {}
-	local guard = 0
-	while self:HasPendingWork() and guard < self._maxQueuedCandidates * 4 do
-		guard += 1
-		local batch = self:Step(math.max(self._cellBudget, self._maxPocketCells * 3 + 16))
-		for _, index in batch do table.insert(annexed, index) end
+	while inspected < ownerCount do
+		local ownerId = self._ownerOrder[ordinal]
+		local record = self._owners[ownerId]
+		local tileCount = self._world:GetOwnedCount(ownerId)
+		local due = tileCount > 0
+			and (tick - record.lastCalc > self._intervalTicks or tileCount < self._tinyOwnerThreshold)
+			and self._world:GetLastTileChangeTick(ownerId) >= record.lastCalc
+		if due then
+			if self._lastScannedOwners >= self._maxOwnerChecksPerTick
+				or (self._lastScannedOwners > 0 and os.clock() - startedAt >= self._timeBudgetSeconds) then
+				self._ownerCursor = ordinal
+				break
+			end
+			record.lastCalc = tick
+			self._lastScannedOwners += 1
+			self._lastVisitedBorderTiles += self._world:GetBorderCount(ownerId)
+			local checkStarted = os.clock()
+			local ownerChanged = self:EvaluateOwner(ownerId)
+			local elapsed = os.clock() - checkStarted
+			if elapsed >= self._slowCheckSeconds then
+				warn(string.format(
+					"Annexation check for owner %d visited %d border cells in %.2fms",
+					ownerId,
+					self._world:GetBorderCount(ownerId),
+					elapsed * 1000
+				))
+			end
+			self._lastTransferredCells += #ownerChanged
+			for _, index in ownerChanged do table.insert(changed, index) end
+		end
+		inspected += 1
+		ordinal = (ordinal % ownerCount) + 1
+		self._ownerCursor = ordinal
 	end
-	table.sort(annexed)
-	return annexed
+	table.sort(changed)
+	return changed
+end
+
+function TerritoryAnnexation:GetDiagnostics()
+	return {
+		scannedOwners = self._lastScannedOwners,
+		visitedBorderTiles = self._lastVisitedBorderTiles,
+		transferredCells = self._lastTransferredCells,
+	}
 end
 
 return table.freeze(TerritoryAnnexation)

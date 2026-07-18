@@ -320,6 +320,14 @@ function Spec.Run()
 
 	do
 		local simulation = select(1, runScenario(TerritorySimulation, 1, base))
+		local beforeGrant = simulation:GetAvailableTroops()
+		assertEqual(simulation:DebugGrantAvailableTroops(100000), 100000, "developer grant reports exact amount")
+		assertEqual(simulation:GetAvailableTroops(), beforeGrant + 100000, "developer grant adds exact reserve troops")
+		assertEqual(simulation:DebugGrantAvailableTroops(-1), 0, "developer grant rejects negative amounts")
+	end
+
+	do
+		local simulation = select(1, runScenario(TerritorySimulation, 1, base))
 		local expectedMax = 2 * (math.pow(49, 0.6) * 1000 + 50000)
 		assert(math.abs(simulation:GetMaxTroops() - expectedMax) < 0.001, "maximum troops formula")
 		local beforeIdle = simulation:GetAvailableTroops()

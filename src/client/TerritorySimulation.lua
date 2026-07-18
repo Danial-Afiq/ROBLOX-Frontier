@@ -666,6 +666,14 @@ function TerritorySimulation:ReturnAvailableTroops(amount: number): number
 	return self._availableTroops - before
 end
 
+function TerritorySimulation:DebugGrantAvailableTroops(amount: number): number
+	if type(amount) ~= "number" or amount ~= amount then return 0 end
+	local granted = math.floor(math.max(0, amount))
+	if granted < 1 then return 0 end
+	self._availableTroops += granted
+	return granted
+end
+
 function TerritorySimulation:RemoveDefendingTroops(amount: number): number
 	if type(amount) ~= "number" or amount <= 0 then return 0 end
 	local removed = math.min(self._availableTroops, amount)

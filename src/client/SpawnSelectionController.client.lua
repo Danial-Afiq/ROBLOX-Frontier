@@ -188,6 +188,14 @@ for _, speed in { 1, 2, 3 } do
 	speedButtons[speed] = button
 end
 
+local cheatTroopsButton: TextButton? = nil
+if RunService:IsStudio() and GameConfig.DeveloperCheatsEnabled then
+	timeControls.Size = UDim2.fromOffset(310, 42)
+	cheatTroopsButton = makeTimeButton("CheatTroopsButton", "+100K", 76, timeControls)
+	cheatTroopsButton.BackgroundColor3 = Color3.fromRGB(119, 77, 28)
+	cheatTroopsButton.TextColor3 = Color3.fromRGB(255, 226, 158)
+end
+
 local function updateTimeControls()
 	for speed, button in speedButtons do
 		local selected = speed == gameSpeed
@@ -209,6 +217,14 @@ for speed, button in speedButtons do
 	local selectedSpeed = speed
 	button.Activated:Connect(function()
 		commandEvent:FireServer(NetworkProtocol.Intent.SetSpeed, { speed = selectedSpeed })
+	end)
+end
+
+
+if cheatTroopsButton then
+	cheatTroopsButton.Activated:Connect(function()
+		if not isConfirmed then return end
+		commandEvent:FireServer(NetworkProtocol.Intent.DebugAddTroops, {})
 	end)
 end
 

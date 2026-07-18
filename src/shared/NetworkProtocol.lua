@@ -12,6 +12,7 @@ NetworkProtocol.Intent = table.freeze({
 	SetAttackFraction = "SetAttackFraction",
 	SetPaused = "SetPaused",
 	SetSpeed = "SetSpeed",
+	DebugAddTroops = "DebugAddTroops",
 	RequestSnapshot = "RequestSnapshot",
 })
 

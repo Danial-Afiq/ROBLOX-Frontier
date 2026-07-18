@@ -1,6 +1,8 @@
 -- Central prototype tuning. Keep authoritative multiplayer values on the server later.
 return table.freeze({
 	StartingTroops = 10000,
+	DeveloperCheatsEnabled = true,
+	DeveloperTroopGrant = 100000,
 
 	-- OpenFront-style reserve growth, evaluated once per 0.10-second simulation tick.
 	-- Land raises max troops; current reserve drives replenishment until that cap is reached.

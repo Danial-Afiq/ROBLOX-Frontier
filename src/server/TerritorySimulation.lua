@@ -606,6 +606,61 @@ function TerritorySimulation:LoseConqueredCell(x: number, y: number): boolean
 	return true
 end
 
+-- Annexation transfers complete ownership components. Applying the state in
+-- bulk avoids recalculating capacity and rebuilding the same neighbouring
+-- borders after every individual cell.
+function TerritorySimulation:GainConqueredCells(indices): number
+	if type(indices) ~= "table" then return 0 end
+	local gained = 0
+	for _, index in indices do
+		if not isInteger(index) or index < 0 or index >= self._width * self._height then continue end
+		local state = buffer.readu8(self._states, index)
+		if state == STATE_OWNED then continue end
+		if state == STATE_QUEUED then
+			self._queuedVersions[index] = nil
+			self._liveFrontierCount = math.max(0, self._liveFrontierCount - 1)
+		end
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		buffer.writeu8(self._states, index, STATE_OWNED)
+		self._ownedCount += 1
+		self._ownedSumX += x
+		self._ownedSumY += y
+		self:_recordClaim(index)
+		gained += 1
+	end
+	if gained == 0 then return 0 end
+	self._capacityDirty = true
+	for _, index in indices do
+		if buffer.readu8(self._states, index) == STATE_OWNED then
+			self:_refreshBordersAround(index % self._width, math.floor(index / self._width))
+		end
+	end
+	return gained
+end
+
+function TerritorySimulation:LoseConqueredCells(indices): number
+	if type(indices) ~= "table" then return 0 end
+	local lost = 0
+	for _, index in indices do
+		if not isInteger(index) or index < 0 or index >= self._width * self._height
+			or buffer.readu8(self._states, index) ~= STATE_OWNED then
+			continue
+		end
+		local x = index % self._width
+		local y = math.floor(index / self._width)
+		buffer.writeu8(self._states, index, STATE_NEUTRAL)
+		self._ownedCount = math.max(0, self._ownedCount - 1)
+		self._ownedSumX -= x
+		self._ownedSumY -= y
+		self:_setOwnedBorder(index, false)
+		self._combatBorder[index] = nil
+		lost += 1
+	end
+	if lost > 0 then self._capacityDirty = true end
+	return lost
+end
+
 function TerritorySimulation:GetCombatFrontier(targetOwnerId: number): { number }
 	if self._getCellOwnerId == nil then return {} end
 	local frontier = {}
@@ -668,6 +723,16 @@ function TerritorySimulation:ReturnAvailableTroops(amount: number): number
 	local before = self._availableTroops
 	self._availableTroops = math.min(self._maxTroops, before + amount)
 	return self._availableTroops - before
+end
+
+-- Intentionally bypasses the normal land-based troop cap. This is called only
+-- by MatchServer's Studio-gated developer command.
+function TerritorySimulation:DebugGrantAvailableTroops(amount: number): number
+	if type(amount) ~= "number" or amount ~= amount then return 0 end
+	local granted = math.floor(math.max(0, amount))
+	if granted < 1 then return 0 end
+	self._availableTroops += granted
+	return granted
 end
 
 function TerritorySimulation:RemoveDefendingTroops(amount: number): number

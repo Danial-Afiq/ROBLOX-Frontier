@@ -1,6 +1,10 @@
 -- Authoritative match tuning. Clients may mirror these values for presentation only.
 return table.freeze({
 	StartingTroops = 10000,
+	-- Temporary Studio-only testing control. MatchServer also checks IsStudio(),
+	-- so enabling this value cannot expose the cheat in a published server.
+	DeveloperCheatsEnabled = true,
+	DeveloperTroopGrant = 100000,
 
 	-- OpenFront-style reserve growth, evaluated once per 0.10-second simulation tick.
 	-- Land raises max troops; current reserve drives replenishment until that cap is reached.
@@ -46,17 +50,14 @@ return table.freeze({
 	CombatCompactnessWeight = 0.50,
 	CombatFrontNoisePriority = 24,
 
-	-- Annexation scans and transfers are shared across ticks so bots cannot stall a frame.
-	AnnexMaxPocketCells = 16000,
-	AnnexCellBudgetPerTick = 500,
-	AnnexTimeBudgetMilliseconds = 0.75,
-	AnnexJobSliceCells = 32,
-	AnnexMaxActiveJobs = 8,
-	AnnexMaxQueuedCandidates = 2048,
-	-- Resolve tiny combat-created islands before ownership deltas are broadcast. The
-	-- strict per-tick work cap prevents this fast path from becoming a map scan.
-	AnnexImmediateMaxPocketCells = 256,
-	AnnexImmediateWorkCellsPerTick = 1024,
+	-- OpenFront-style cluster cleanup. Owners are staggered across twenty ticks
+	-- and are inspected only after their territory changes. Checks start from
+	-- maintained owner borders; they never scan open neutral regions.
+	AnnexClusterIntervalTicks = 20,
+	AnnexTinyOwnerThreshold = 100,
+	AnnexMaxOwnerChecksPerTick = 8,
+	AnnexTimeBudgetMilliseconds = 1.0,
+	AnnexSlowCheckWarningMilliseconds = 5.0,
 
 	-- Expansion, combat, and annexation all mutate the same world. These caps
 	-- bound the total authoritative work produced by one 0.10-second tick.
