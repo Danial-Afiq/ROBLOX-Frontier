@@ -5,7 +5,10 @@ local WorldTerritoryRenderer = {}
 WorldTerritoryRenderer.__index = WorldTerritoryRenderer
 
 local MAX_TILE_SIZE = 1024
-local DIRTY_CHUNK_SIZE = 32
+-- Smaller dirty blocks avoid repainting 1,024 pixels when a sparse frontier
+-- changed only a handful. They remain large enough to keep EditableImage write
+-- call counts bounded and deduplicated across neighboring captures.
+local DIRTY_CHUNK_SIZE = 16
 local DEFAULT_MAX_PIXELS_PER_FRAME = 32768
 local DEFAULT_MAX_WRITES_PER_FRAME = 64
 local DEFAULT_MAX_RENDER_MILLISECONDS = 4.0
@@ -22,6 +25,12 @@ end
 local function bordersNeighbor(ownerId: number, neighborOwnerId: number): boolean
 	if neighborOwnerId == ownerId then return false end
 	return neighborOwnerId == 0 or ownerId > neighborOwnerId
+end
+
+local function ownerPairKey(leftOwnerId: number, rightOwnerId: number): string?
+	if leftOwnerId <= 0 or rightOwnerId <= 0 or leftOwnerId == rightOwnerId then return nil end
+	if leftOwnerId > rightOwnerId then leftOwnerId, rightOwnerId = rightOwnerId, leftOwnerId end
+	return tostring(leftOwnerId) .. ":" .. tostring(rightOwnerId)
 end
 
 local function destroyImages(images)
@@ -114,6 +123,9 @@ function WorldTerritoryRenderer.new(config)
 	self._tiles, self._editableImages, self._overlay = tiles, editableImages, overlay
 	self._palettes = {}
 	self._combatStyles = {}
+	self._activeCombatPairs = {}
+	self._pairKeysByCell = {}
+	self._cellsByPair = {}
 	self._getOwnerId = nil
 	self._ownerBuffer = nil
 	self._maxPixelsPerFrame = maxPixelsPerFrame
@@ -128,6 +140,8 @@ end
 function WorldTerritoryRenderer:SetOwnershipBuffer(owners: buffer)
 	assert(typeof(owners) == "buffer" and buffer.len(owners) == self._width * self._height, "Ownership buffer size mismatch")
 	self._ownerBuffer = owners
+	table.clear(self._pairKeysByCell)
+	table.clear(self._cellsByPair)
 end
 
 function WorldTerritoryRenderer:RegisterOwner(ownerId: number, color: Color3, alpha: number?, borderColor: Color3?, borderAlpha: number?)
@@ -170,6 +184,18 @@ function WorldTerritoryRenderer:_styleForCell(index)
 		return 0
 	end
 	if ownerId == 0 then return 0 end
+	local pairKeys = self._pairKeysByCell[index]
+	if pairKeys then
+		local defenderStyle = nil
+		for pairKey in pairKeys do
+			local pair = self._activeCombatPairs[pairKey]
+			if pair then
+				if ownerId == pair.attackerId then return ATTACKER_COMBAT_STYLE end
+				if ownerId == pair.defenderId then defenderStyle = DEFENDER_COMBAT_STYLE end
+			end
+		end
+		if defenderStyle then return defenderStyle end
+	end
 	local border = x == 0 or y == 0 or x + 1 == self._width or y + 1 == self._height
 	if not border then
 		-- Both territories used to darken their edge cell, producing a two-pixel
@@ -188,6 +214,40 @@ function WorldTerritoryRenderer:_styleForCell(index)
 		end
 	end
 	return ownerId * 2 + if border then 1 else 0
+end
+
+function WorldTerritoryRenderer:_refreshPairMembership(index)
+	local previous = self._pairKeysByCell[index]
+	if previous then
+		for key in previous do
+			local cells = self._cellsByPair[key]
+			if cells then
+				cells[index] = nil
+				if next(cells) == nil then self._cellsByPair[key] = nil end
+			end
+		end
+		self._pairKeysByCell[index] = nil
+	end
+	if self._ownerBuffer == nil then return end
+	local ownerId = buffer.readu8(self._ownerBuffer, index)
+	if ownerId == 0 then return end
+	local x, y = index % self._width, math.floor(index / self._width)
+	local pairKeys = {}
+	local function addNeighbor(neighborIndex)
+		local key = ownerPairKey(ownerId, buffer.readu8(self._ownerBuffer, neighborIndex))
+		if key then pairKeys[key] = true end
+	end
+	if x > 0 then addNeighbor(index - 1) end
+	if x + 1 < self._width then addNeighbor(index + 1) end
+	if y > 0 then addNeighbor(index - self._width) end
+	if y + 1 < self._height then addNeighbor(index + self._width) end
+	if next(pairKeys) == nil then return end
+	self._pairKeysByCell[index] = pairKeys
+	for key in pairKeys do
+		local cells = self._cellsByPair[key]
+		if cells == nil then cells = {} self._cellsByPair[key] = cells end
+		cells[index] = true
+	end
 end
 
 function WorldTerritoryRenderer:_rgbaForStyle(style)
@@ -223,10 +283,43 @@ function WorldTerritoryRenderer:QueueClaims(indices, getOwnerId)
 			end
 		end
 	end
-	local ordered = {}
-	for index in affected do table.insert(ordered, index) end
-	table.sort(ordered)
-	for _, index in ordered do self:_queueChunkForCell(index % self._width, math.floor(index / self._width)) end
+	for index in affected do
+		self:_refreshPairMembership(index)
+		self:_queueChunkForCell(index % self._width, math.floor(index / self._width))
+	end
+end
+
+function WorldTerritoryRenderer:UpdateCombatPairs(pairs, getOwnerId)
+	if self._destroyed then return end
+	assert(type(pairs) == "table", "pairs must be a table")
+	assert(type(getOwnerId) == "function", "getOwnerId must be a function")
+	self._getOwnerId = getOwnerId
+	local nextPairs = {}
+	for _, pair in pairs do
+		if type(pair) ~= "table" then continue end
+		local attackerId, defenderId = pair.attackerId, pair.defenderId
+		if type(attackerId) ~= "number" or type(defenderId) ~= "number" then continue end
+		local key = ownerPairKey(attackerId, defenderId)
+		if key then nextPairs[key] = { attackerId = attackerId, defenderId = defenderId } end
+	end
+	local changedPairs = {}
+	for key, oldPair in self._activeCombatPairs do
+		local nextPair = nextPairs[key]
+		if nextPair == nil or nextPair.attackerId ~= oldPair.attackerId then changedPairs[key] = true end
+	end
+	for key, nextPair in nextPairs do
+		local oldPair = self._activeCombatPairs[key]
+		if oldPair == nil or oldPair.attackerId ~= nextPair.attackerId then changedPairs[key] = true end
+	end
+	self._activeCombatPairs = nextPairs
+	for key in changedPairs do
+		local cells = self._cellsByPair[key]
+		if cells then
+			for index in cells do
+				self:_queueChunkForCell(index % self._width, math.floor(index / self._width))
+			end
+		end
+	end
 end
 
 function WorldTerritoryRenderer:UpdateCombatFront(attackerIndices, defenderIndices, getOwnerId)

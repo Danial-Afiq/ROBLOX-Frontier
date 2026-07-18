@@ -471,10 +471,14 @@ function TerritorySimulation:StartOrReinforceAttack(x: number, y: number): (bool
 	return true
 end
 
-function TerritorySimulation:Step(): { number }
+-- `maxClaims` is supplied by the authoritative scheduler. Regeneration still
+-- runs when the budget is zero, so owners that are waiting for their fair
+-- round-robin expansion slice never lose population growth.
+function TerritorySimulation:Step(maxClaims: number?): { number }
+	local claimLimit = if maxClaims == nil then math.huge else math.max(0, math.floor(maxClaims))
 	if self._capacityDirty then self:_recalculateMaxTroops() end
 	self:_regenerateAvailableTroops()
-	if not self._attackActive then return {} end
+	if not self._attackActive or claimLimit == 0 then return {} end
 	if self._activeAttackTroops < 1 then
 		self._activeAttackTroops = 0
 		self:_finishAttack(false)
@@ -487,7 +491,7 @@ function TerritorySimulation:Step(): { number }
 	local claimed = {}
 	local deferred = {}
 	self._deferredThisTick = {}
-	while availableTileBudget > 0 and self._activeAttackTroops >= 1 do
+	while availableTileBudget > 0 and self._activeAttackTroops >= 1 and #claimed < claimLimit do
 		local node = self:_popValidFrontier()
 		if node == nil then break end
 		local ownedNeighbors = self:_ownedNeighborCount(node.x, node.y)

@@ -181,9 +181,12 @@ function Spec.Run()
 	combatRenderer:RegisterOwner(1, Color3.fromRGB(20, 120, 220), 165, Color3.fromRGB(5, 30, 60), 225)
 	combatRenderer:RegisterOwner(2, Color3.fromRGB(220, 100, 70), 165, Color3.fromRGB(60, 20, 10), 225)
 	local combatOwners = { [0] = 1, [1] = 2, [2] = 2 }
+	local combatOwnerBuffer = buffer.create(3)
+	for index = 0, 2 do buffer.writeu8(combatOwnerBuffer, index, combatOwners[index]) end
 	local function combatOwnerAt(x, y) return combatOwners[y * 3 + x] or 0 end
+	combatRenderer:SetOwnershipBuffer(combatOwnerBuffer)
 	combatRenderer:QueueClaims({ 0, 1, 2 }, combatOwnerAt)
-	combatRenderer:UpdateCombatFront({ 0 }, { 1 }, combatOwnerAt)
+	combatRenderer:UpdateCombatPairs({ { attackerId = 1, defenderId = 2 } }, combatOwnerAt)
 	combatRenderer:FlushForTesting()
 	local combatPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
 	assert(buffer.readu8(combatPixels, 0) == 176, "attacker border uses muted red")
@@ -192,23 +195,22 @@ function Spec.Run()
 	assert(buffer.readu8(combatPixels, 4) == 112, "defender border uses dull red")
 	assert(buffer.readu8(combatPixels, 7) == 72, "defender border is strongly translucent")
 	combatOwners[1] = 1
-	-- The server sends the combat front for the new ownership revision before the
-	-- client gradually reveals that revision. Painting the captured cell must not
-	-- erase the synchronized front and expose the normal dark ownership border.
-	combatRenderer:UpdateCombatFront({ 1 }, { 2 }, combatOwnerAt)
+	buffer.writeu8(combatOwnerBuffer, 1, 1)
+	-- The active owner pair stays stable while ownership moves. Incremental
+	-- membership derives the new two-sided combat edge without a server pixel list.
 	combatRenderer:QueueClaims({ 1 }, combatOwnerAt)
 	combatRenderer:FlushForTesting()
 	local capturedPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
 	assert(buffer.readu8(capturedPixels, 4) == 176, "ownership presentation preserves the current attacker combat border")
 	assert(buffer.readu8(capturedPixels, 8) == 112, "ownership presentation preserves the current defender combat border")
-	combatRenderer:UpdateCombatFront({}, {}, combatOwnerAt)
+	combatRenderer:UpdateCombatPairs({}, combatOwnerAt)
 	combatRenderer:FlushForTesting()
 	local restoredPixels = combatRenderer._tiles[1].editableImage:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
 	assert(buffer.readu8(restoredPixels, 0) ~= 255 and buffer.readu8(restoredPixels, 4) ~= 255, "finished combat restores ownership borders")
 	combatRenderer:Destroy()
 	combatContainer:Destroy()
 
-	-- Rendering is atomic at the 32x32 dirty-chunk level. A frame may defer
+	-- Rendering is atomic at the 16x16 dirty-chunk level. A frame may defer
 	-- complete chunks, but it must never expose a partially painted row.
 	local budgetContainer = Instance.new("Frame")
 	local budgetRenderer = assert(WorldRenderer.new({
@@ -235,7 +237,7 @@ function Spec.Run()
 	for index = 0, 64 do
 		if buffer.readu8(firstBudgetPixels, index * 4 + 3) > 0 then firstFramePainted += 1 end
 	end
-	assert(firstFramePainted == 32, "one frame renders exactly one complete dirty chunk")
+	assert(firstFramePainted == 16, "one frame renders exactly one complete dirty chunk")
 
 	budgetOwners[64] = 2
 	budgetRenderer:QueueClaims({ 64 }, budgetOwnerAt)

@@ -21,8 +21,19 @@ return table.freeze({
 	-- while terrain and the live troop ratio determine each captured tile's cost and losses.
 	CombatRetreatSurvivorFraction = 0.75,
 	CombatTickIntervalSeconds = 0.10,
-	CombatAttackBudgetMin = 0.01,
-	CombatAttackBudgetMax = 0.50,
+	-- Attack pressure scales linearly with the live committed/defending troop
+	-- ratio until the safety ceiling. A 10x army therefore advances much faster
+	-- than an even fight, while the global scheduler still bounds total work.
+	CombatAttackRatioScale = 0.40,
+	CombatAttackBudgetMin = 0.02,
+	-- Preserve overwhelming advantages up to roughly 40:1. The global world
+	-- budget below remains the hard performance guard for crowded matches.
+	CombatAttackBudgetMax = 16.00,
+	-- A massive army must not be bottlenecked by a tiny geographic contact line.
+	-- Each full ratio point above even strength contributes virtual frontier
+	-- width, while captures still originate from valid connected border cells.
+	CombatOverwhelmingFrontierPerRatio = 2.00,
+	CombatOverwhelmingFrontierMax = 256,
 	CombatFrontierBudgetMultiplier = 3,
 	CombatFrontierRandomBonusMax = 4,
 	CombatTerrainPriority = table.freeze({ [1] = 1.0, [2] = 1.5, [3] = 2.0 }),
@@ -30,6 +41,11 @@ return table.freeze({
 	CombatTerrainSpeed = table.freeze({ [1] = 16.5, [2] = 20.0, [3] = 25.0 }),
 	CombatHumanVsBotDefenseMultiplier = 0.70,
 	CombatMaxCapturesPerTick = 512,
+	-- All simultaneous attacks share this capture budget. A small per-attack
+	-- slice keeps a crowded 100-bot match fair instead of letting the first
+	-- attacker consume the whole server frame.
+	CombatGlobalCapturesPerTick = 1024,
+	CombatCapturesPerAttackSlice = 32,
 	CombatDefeatTileThreshold = 100,
 	CombatCompactnessWeight = 0.50,
 	CombatFrontNoisePriority = 24,
@@ -46,6 +62,17 @@ return table.freeze({
 	AnnexImmediateMaxPocketCells = 256,
 	AnnexImmediateWorkCellsPerTick = 1024,
 
+	-- Expansion, combat, and annexation all mutate the same world. These caps
+	-- bound the total authoritative work produced by one 0.10-second tick.
+	GlobalTerritoryWorkPerTick = 2048,
+	NeutralGlobalCapturesPerTick = 768,
+	NeutralCapturesPerOwnerSlice = 16,
+
+	-- Replication is change-only. Ownership remains tick-rate responsive while
+	-- status text and combat metadata use slower, human-readable cadences.
+	OwnerStatusIntervalSeconds = 0.50,
+	CombatVisualIntervalSeconds = 0.25,
+
 	BotCount = 100,
 	-- IDs 1..128 are reserved for players; bots live in the upper half of the byte.
 	BotFirstOwnerId = 129,
@@ -60,8 +87,9 @@ return table.freeze({
 	BotThinkMaxSeconds = 5.0,
 
 	-- OpenFront-style per-tribe decision ranges. Percent values are inclusive integers.
-	BotAttackTickMin = 12,
-	BotAttackTickMax = 30,
+	BotAttackTickMin = 40,
+	BotAttackTickMax = 80,
+	BotMaxDecisionsPerTick = 4,
 	BotTriggerRatioMinPercent = 50,
 	BotTriggerRatioMaxPercent = 60,
 	BotReserveRatioMinPercent = 30,

@@ -1,7 +1,7 @@
 local Spec = {}
 
 local function makeHarness(overrides)
-	local scripts = game.StarterPlayer.StarterPlayerScripts
+	local scripts = game.ServerScriptService:WaitForChild("OpenFrontServer")
 	local BotCombatAI = require(scripts.BotCombatAI)
 	local simulation = {
 		available = overrides.available or 8000,
@@ -68,8 +68,10 @@ local function makeHarness(overrides)
 end
 
 function Spec.Run()
-	local GameConfig = require(game.StarterPlayer.StarterPlayerScripts.GameConfig)
-	assert(GameConfig.BotAttackTickMin == 12 and GameConfig.BotAttackTickMax == 30, "bots use the faster strategic cadence")
+	local GameConfig = require(game.ServerScriptService.OpenFrontServer.GameConfig)
+	assert(GameConfig.BotAttackTickMin == 40 and GameConfig.BotAttackTickMax == 80,
+		"bots use the staggered OpenFront-style strategic cadence")
+	assert(GameConfig.BotMaxDecisionsPerTick == 4, "bot decisions are globally bounded per simulation tick")
 	do
 		local ai = makeHarness({})
 		local profile = ai:GetProfile()

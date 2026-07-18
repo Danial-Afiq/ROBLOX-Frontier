@@ -392,9 +392,9 @@ function TerritoryAnnexation:_advanceJob(job, budget: number, annexed): (number,
 	return used, false
 end
 
-function TerritoryAnnexation:Step(cellBudget: number?): ({ number }, number)
+function TerritoryAnnexation:Step(cellBudget: number?, respectTimeBudget: boolean?): ({ number }, number)
 	local budget = math.max(1, math.floor(cellBudget or self._cellBudget))
-	local useTimeBudget = cellBudget == nil
+	local useTimeBudget = cellBudget == nil or respectTimeBudget == true
 	local deadline = os.clock() + self._timeBudgetSeconds
 	local annexed = {}
 	local used = 0

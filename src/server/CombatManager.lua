@@ -63,6 +63,8 @@ function CombatManager.new(config)
 	self._attacks = {}
 	self._tick = 0
 	self._seed = config.Seed or 1
+	self._roundRobinCursor = 1
+	self._visualRevision = 0
 	return self
 end
 
@@ -166,6 +168,7 @@ function CombatManager:_finishAttack(attackerId: number, returnFraction: number)
 	local attack = self._attacks[attackerId]
 	if attack == nil then return false end
 	self._attacks[attackerId] = nil
+	self._visualRevision += 1
 	if attack.troops > 0 and returnFraction > 0 then
 		local owner = self._owners[attackerId]
 		if owner then owner.simulation:ReturnAvailableTroops(attack.troops * returnFraction) end
@@ -225,6 +228,7 @@ function CombatManager:_startWithCommittedTroops(attackerId: number, targetId: n
 		noiseSeed = if seed == 0 then 0x6D2B79F5 else seed,
 	}
 	self._attacks[attackerId] = attack
+	self._visualRevision += 1
 	self:_seedFrontier(attack)
 	if attack.liveFrontier == 0 then
 		self:_finishAttack(attackerId, 1)
@@ -258,12 +262,19 @@ function CombatManager:StartOrReinforceAt(attackerId: number, x: number, y: numb
 end
 
 function CombatManager:_attackBudget(attack, defenderTroops: number): number
+	local troopRatio = attack.troops / math.max(defenderTroops, 1)
 	local ratioPressure = math.clamp(
-		((5 * attack.troops) / math.max(defenderTroops, 1)) * 2,
+		troopRatio * GameConfig.CombatAttackRatioScale,
 		GameConfig.CombatAttackBudgetMin,
 		GameConfig.CombatAttackBudgetMax
 	)
-	local frontierWidth = attack.liveFrontier + self:_nextRandomInteger(attack, GameConfig.CombatFrontierRandomBonusMax)
+	local overwhelmingWidth = math.min(
+		math.max(0, troopRatio - 1) * GameConfig.CombatOverwhelmingFrontierPerRatio,
+		GameConfig.CombatOverwhelmingFrontierMax
+	)
+	local frontierWidth = attack.liveFrontier
+		+ self:_nextRandomInteger(attack, GameConfig.CombatFrontierRandomBonusMax)
+		+ overwhelmingWidth
 	return ratioPressure * frontierWidth * GameConfig.CombatFrontierBudgetMultiplier
 end
 
@@ -321,26 +332,31 @@ function CombatManager:_capture(attack, index: number): boolean
 	return true
 end
 
-function CombatManager:_stepAttack(attack, changed)
+function CombatManager:_stepAttack(attack, changed, maxCaptures: number?): number
+	local captureLimit = math.max(0, math.floor(maxCaptures or GameConfig.CombatMaxCapturesPerTick))
 	local defender = self._owners[attack.targetId]
 	if defender == nil or self._world:GetOwnedCount(attack.targetId) <= 0 then
 		self:_finishAttack(attack.attackerId, 1)
-		return
+		return 0
 	end
 	if attack.troops < 1 then
 		self:_finishAttack(attack.attackerId, 0)
-		return
+		return 0
 	end
+	if captureLimit == 0 then return 0 end
 
 	local defenderTroops = math.max(0, defender.simulation:GetAvailableTroops())
-	attack.tileBudget = self:_attackBudget(attack, defenderTroops)
-	if self._world:GetOwnedCount(attack.targetId) < GameConfig.CombatDefeatTileThreshold then
-		attack.tileBudget = math.huge
+	if attack.budgetTick ~= self._tick then
+		attack.budgetTick = self._tick
+		attack.tileBudget = self:_attackBudget(attack, defenderTroops)
+		if self._world:GetOwnedCount(attack.targetId) < GameConfig.CombatDefeatTileThreshold then
+			attack.tileBudget = math.huge
+		end
 	end
 
 	local capturesThisTick = 0
 	while attack.tileBudget > 0 and attack.troops >= 1
-		and capturesThisTick < GameConfig.CombatMaxCapturesPerTick do
+		and capturesThisTick < math.min(GameConfig.CombatMaxCapturesPerTick, captureLimit) do
 		local index = self:_popCandidate(attack)
 		if index == nil then break end
 		local x, y = index % self._width, math.floor(index / self._width)
@@ -357,7 +373,7 @@ function CombatManager:_stepAttack(attack, changed)
 		if self._world:GetOwnedCount(attack.targetId) <= 0 then break end
 	end
 
-	if self._attacks[attack.attackerId] ~= attack then return end
+	if self._attacks[attack.attackerId] ~= attack then return capturesThisTick end
 	if attack.troops < 1 then
 		self:_finishAttack(attack.attackerId, 0)
 	elseif self._world:GetOwnedCount(attack.targetId) <= 0 then
@@ -365,18 +381,41 @@ function CombatManager:_stepAttack(attack, changed)
 	elseif attack.liveFrontier == 0 then
 		self:_finishAttack(attack.attackerId, 1)
 	end
+	return capturesThisTick
 end
 
-function CombatManager:Step(): { number }
+function CombatManager:Step(maxCaptures: number?): { number }
 	self._tick += 1
 	local attackerIds = {}
 	for attackerId in self._attacks do table.insert(attackerIds, attackerId) end
 	table.sort(attackerIds)
 	local changed = {}
-	for _, attackerId in attackerIds do
-		local attack = self._attacks[attackerId]
-		if attack then self:_stepAttack(attack, changed) end
+	if #attackerIds == 0 then
+		self._roundRobinCursor = 1
+		return changed
 	end
+	local remaining = math.max(0, math.floor(maxCaptures or GameConfig.CombatGlobalCapturesPerTick))
+	local start = ((self._roundRobinCursor - 1) % #attackerIds) + 1
+	local lastOrdinal = start
+	while remaining > 0 do
+		local capturedThisPass = 0
+		for offset = 0, #attackerIds - 1 do
+			if remaining <= 0 then break end
+			local ordinal = ((start - 1 + offset) % #attackerIds) + 1
+			lastOrdinal = ordinal
+			local attackerId = attackerIds[ordinal]
+			local attack = self._attacks[attackerId]
+			if attack then
+				local slice = math.min(remaining, GameConfig.CombatCapturesPerAttackSlice)
+				local captured = self:_stepAttack(attack, changed, slice)
+				remaining -= captured
+				capturedThisPass += captured
+			end
+		end
+		if capturedThisPass == 0 then break end
+		start = (lastOrdinal % #attackerIds) + 1
+	end
+	self._roundRobinCursor = (lastOrdinal % #attackerIds) + 1
 	return changed
 end
 
@@ -443,6 +482,24 @@ function CombatManager:GetAdjacentTargetIds(ownerId: number): { number }
 	return if owner then owner.simulation:GetAdjacentEnemyOwnerIds() else {}
 end
 
+function CombatManager:GetVisualRevision(): number return self._visualRevision end
+
+-- Replicate attack topology, not every border pixel. Clients already own an
+-- authoritative byte-per-cell mirror and can derive the two sides of a shared
+-- border incrementally whenever nearby ownership changes.
+function CombatManager:GetActivePairs()
+	local pairs = {}
+	for attackerId, attack in self._attacks do
+		table.insert(pairs, {
+			key = tostring(attackerId) .. ":" .. tostring(attack.targetId),
+			attackerId = attackerId,
+			defenderId = attack.targetId,
+		})
+	end
+	table.sort(pairs, function(left, right) return left.key < right.key end)
+	return pairs
+end
+
 function CombatManager:GetCombatVisuals(playerOwnerId: number, includeFronts: boolean?)
 	local shouldIncludeFronts = includeFronts ~= false
 	local attackerFrontSet = {}
@@ -493,6 +550,7 @@ function CombatManager:GetCombatVisuals(playerOwnerId: number, includeFronts: bo
 		attackerFrontIndices = attackerIndices,
 		defenderFrontIndices = defenderIndices,
 		engagements = engagements,
+		activePairs = self:GetActivePairs(),
 	}
 end
 

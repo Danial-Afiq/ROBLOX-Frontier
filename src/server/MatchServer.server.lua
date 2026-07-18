@@ -12,7 +12,8 @@ local BotCombatAI = require(script.Parent:WaitForChild("BotCombatAI"))
 local TerritoryAnnexation = require(script.Parent:WaitForChild("TerritoryAnnexation"))
 
 local TICK_SECONDS = TerritorySimulation.PrototypeConfig.TickIntervalSeconds
-local STATUS_INTERVAL_SECONDS = 0.20
+local STATUS_INTERVAL_SECONDS = GameConfig.OwnerStatusIntervalSeconds
+local COMBAT_VISUAL_INTERVAL_SECONDS = GameConfig.CombatVisualIntervalSeconds
 local MAX_CATCHUP_TICKS = 5
 local MAX_PLAYER_OWNER_ID = 128
 local VALID_SPEEDS = { [1] = true, [2] = true, [3] = true }
@@ -50,6 +51,7 @@ local combat = CombatManager.new({ World = world, MapData = MapData, Seed = os.t
 local annexation = TerritoryAnnexation.new({ World = world, MapData = MapData })
 
 local owners = {}
+local ownerOrder = {}
 local playerContexts = {}
 local playerByOwnerId = {}
 local bots = {}
@@ -65,6 +67,11 @@ local hostUserId = 0
 local pendingChangeSet = {}
 local pendingChangeOrder = {}
 local lastStatusBroadcast = 0
+local lastStatusSignatures = {}
+local lastCombatVisualBroadcast = 0
+local lastCombatVisualRevision = -1
+local neutralRoundRobinCursor = 1
+local botThinkCursor = 1
 local snapshotCacheSequence = -1
 local snapshotCache = nil
 local bootstrapCache = {}
@@ -181,7 +188,6 @@ local function ownerStatus(owner)
 		phase = phase,
 		targetOwnerId = combatTargetId,
 		targetName = if combatTargetId and owners[combatTargetId] then owners[combatTargetId].name else nil,
-		targetName = if combatTargetId and owners[combatTargetId] then owners[combatTargetId].name else nil,
 		ownedCells = world:GetOwnedCount(owner.ownerId),
 		centroidX = if centroid then centroid.X else owner.spawnX,
 		centroidY = if centroid then centroid.Y else owner.spawnY,
@@ -282,6 +288,8 @@ end
 
 local function registerOwner(owner)
 	owners[owner.ownerId] = owner
+	table.insert(ownerOrder, owner.ownerId)
+	table.sort(ownerOrder)
 	combat:RegisterOwner(owner.ownerId, owner.simulation, { name = owner.name, isBot = owner.isBot })
 	annexation:RegisterOwner(owner.ownerId, owner.simulation)
 end
@@ -568,21 +576,52 @@ bootstrapRemote.OnServerInvoke = function(player)
 end
 
 local function broadcastCombatVisuals()
-	local globalVisuals = combat:GetCombatVisuals(0, true)
+	local activePairs = combat:GetActivePairs()
 	for player, owner in playerContexts do
 		if player.Parent ~= Players then continue end
 		local visuals = combat:GetCombatVisuals(owner.ownerId, false)
 		stateRemote:FireClient(player, NetworkProtocol.State.CombatVisuals, {
 			sequence = sequence,
-			attackerFrontIndices = globalVisuals.attackerFrontIndices,
-			defenderFrontIndices = globalVisuals.defenderFrontIndices,
+			activePairs = activePairs,
 			engagements = visuals.engagements,
 		})
 	end
+	lastCombatVisualRevision = combat:GetVisualRevision()
+	lastCombatVisualBroadcast = os.clock()
+end
+
+local function statusSignature(status)
+	-- Labels display compact values, so sub-visible changes do not need a remote
+	-- packet. The payload still contains the newest exact value when a bucket
+	-- changes, and snapshots always carry a complete exact status set.
+	local function bucket(value, size) return math.floor((value or 0) / size) end
+	return table.concat({
+		status.phase or "",
+		tostring(status.targetOwnerId or 0),
+		tostring(bucket(status.availableTroops, 50)),
+		tostring(bucket(status.maxTroops, 100)),
+		tostring(bucket(status.neutralCommittedTroops, 50)),
+		tostring(bucket(status.combatCommittedTroops, 50)),
+		tostring(bucket(status.replenishPerSecond, 1)),
+		tostring(status.ownedCells or 0),
+		tostring(bucket(status.centroidX, 2)),
+		tostring(bucket(status.centroidY, 2)),
+	}, "|")
 end
 
 local function broadcastStatuses()
-	local statuses = allOwnerStatuses()
+	local statuses = {}
+	for _, ownerId in ownerOrder do
+		local owner = owners[ownerId]
+		if owner == nil then continue end
+		local status = ownerStatus(owner)
+		local signature = statusSignature(status)
+		if lastStatusSignatures[ownerId] ~= signature then
+			lastStatusSignatures[ownerId] = signature
+			table.insert(statuses, status)
+		end
+	end
+	if #statuses == 0 then return end
 	stateRemote:FireAllClients(NetworkProtocol.State.OwnerStatus, {
 		sequence = sequence,
 		owners = statuses,
@@ -592,33 +631,65 @@ end
 local function simulationStep()
 	simulationTick += 1
 	local changed = {}
-	local ownerIds = {}
-	for ownerId in owners do table.insert(ownerIds, ownerId) end
-	table.sort(ownerIds)
-	for _, ownerId in ownerIds do
+	local remainingWork = GameConfig.GlobalTerritoryWorkPerTick
+	local neutralBudget = math.min(GameConfig.NeutralGlobalCapturesPerTick, remainingWork)
+	local ownerCount = #ownerOrder
+	local neutralStart = if ownerCount > 0 then ((neutralRoundRobinCursor - 1) % ownerCount) + 1 else 1
+	local lastAllocatedOrdinal = nil
+	for offset = 0, ownerCount - 1 do
+		local ordinal = ((neutralStart - 1 + offset) % ownerCount) + 1
+		local ownerId = ownerOrder[ordinal]
 		local owner = owners[ownerId]
 		if world:GetOwnedCount(ownerId) > 0 then
-			local claims = owner.simulation:Step()
+			local slice = if neutralBudget > 0 and owner.simulation:IsAttackActive()
+				then math.min(GameConfig.NeutralCapturesPerOwnerSlice, neutralBudget)
+				else 0
+			if slice > 0 then lastAllocatedOrdinal = ordinal end
+			local claims = owner.simulation:Step(slice)
+			neutralBudget -= #claims
+			remainingWork -= #claims
 			for _, index in claims do table.insert(changed, index) end
 		end
 	end
-	for _, bot in bots do
+	if ownerCount > 0 then
+		neutralRoundRobinCursor = (((lastAllocatedOrdinal or neutralStart) - 1 + 1) % ownerCount) + 1
+	end
+
+	local decisions = 0
+	local botCount = #bots
+	local inspected = 0
+	while botCount > 0 and inspected < botCount and decisions < GameConfig.BotMaxDecisionsPerTick do
+		local ordinal = ((botThinkCursor - 1) % botCount) + 1
+		botThinkCursor = (ordinal % botCount) + 1
+		inspected += 1
+		local bot = bots[ordinal]
 		if world:GetOwnedCount(bot.ownerId) > 0 and simulationTick >= bot.nextThinkTick then
 			bot.ai:Think()
+			decisions += 1
 			bot.nextThinkTick = simulationTick + botRandom:NextInteger(
 				GameConfig.BotAttackTickMin,
 				GameConfig.BotAttackTickMax
 			)
 		end
 	end
-	local combatChanged = combat:Step()
+	local combatBudget = math.min(GameConfig.CombatGlobalCapturesPerTick, math.max(0, remainingWork))
+	local combatChanged = combat:Step(combatBudget)
+	remainingWork -= #combatChanged
 	for _, index in combatChanged do table.insert(changed, index) end
-	if #combatChanged > 0 then
-		local immediateAnnexed = annexation:ResolveMicroPocketsAround(combatChanged)
+	if #combatChanged > 0 and remainingWork > 0 then
+		local immediateAnnexed, immediateWork = annexation:ResolveMicroPocketsAround(
+			combatChanged,
+			GameConfig.AnnexImmediateMaxPocketCells,
+			math.min(GameConfig.AnnexImmediateWorkCellsPerTick, remainingWork)
+		)
+		remainingWork -= immediateWork
 		for _, index in immediateAnnexed do table.insert(changed, index) end
 	end
 	if #changed > 0 then annexation:QueueChanges(changed) end
-	local annexed = annexation:Step()
+	local annexed = {}
+	if remainingWork > 0 then
+		annexed = annexation:Step(math.min(GameConfig.AnnexCellBudgetPerTick, remainingWork), true)
+	end
 	for _, index in annexed do table.insert(changed, index) end
 	addChanges(changed)
 end
@@ -633,7 +704,6 @@ RunService.Heartbeat:Connect(function(deltaTime)
 		simulationStep()
 	end
 	if steps == MAX_CATCHUP_TICKS then accumulatedTime = math.min(accumulatedTime, TICK_SECONDS) end
-	local sentCombatVisuals = false
 	if next(pendingChangeSet) ~= nil then
 		sequence += 1
 		local changes = consumeChanges()
@@ -648,17 +718,16 @@ RunService.Heartbeat:Connect(function(deltaTime)
 			transitions = transitions,
 			presentationDuration = math.clamp(TICK_SECONDS * math.max(steps, 1) / gameSpeed, 1 / 60, 0.12),
 		})
-		-- Keep the visual front on the same authoritative ownership revision.
-		-- Previously it refreshed only with the slower status broadcast, leaving
-		-- old owner borders visible underneath an advancing combat indicator.
-		broadcastCombatVisuals()
-		sentCombatVisuals = true
 	end
 	local now = os.clock()
+	local visualRevision = combat:GetVisualRevision()
+	if visualRevision ~= lastCombatVisualRevision
+		or now - lastCombatVisualBroadcast >= COMBAT_VISUAL_INTERVAL_SECONDS then
+		broadcastCombatVisuals()
+	end
 	if now - lastStatusBroadcast >= STATUS_INTERVAL_SECONDS then
 		lastStatusBroadcast = now
 		broadcastStatuses()
-		if not sentCombatVisuals then broadcastCombatVisuals() end
 	end
 end)
 

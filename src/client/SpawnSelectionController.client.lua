@@ -103,7 +103,7 @@ local localStatus = {
 	replenishPerSecond = 0,
 	liveFrontierCount = 0,
 }
-local latestCombatVisuals = { attackerFrontIndices = {}, defenderFrontIndices = {}, engagements = {} }
+local latestCombatVisuals = { activePairs = {}, engagements = {} }
 local bootstrapState = nil
 local snapshotAssembly = nil
 local pendingConfirm = false
@@ -312,11 +312,7 @@ end
 local function updateCombatFrontVisuals()
 	if territoryRenderer == nil then return end
 	local visuals = latestCombatVisuals
-	territoryRenderer:UpdateCombatFront(
-		visuals.attackerFrontIndices,
-		visuals.defenderFrontIndices,
-		getTerritoryOwnerId
-	)
+	territoryRenderer:UpdateCombatPairs(visuals.activePairs or {}, getTerritoryOwnerId)
 	local active = {}
 	for _, engagement in visuals.engagements do
 		active[engagement.key] = true
@@ -954,21 +950,21 @@ end
 
 local function queuePresentationTransitions(encoded, fallbackIndices, duration)
 	if territoryPresentation == nil or displayWorld == nil then return end
-	local transitions = {}
 	if typeof(encoded) == "buffer" then
-		local decoded, decodeError = NetworkProtocol.DecodeOwnershipTransitions(
+		local queued, queueError = territoryPresentation:QueueEncodedTransitions(
 			encoded,
-			function(index, ownerId) table.insert(transitions, { index = index, ownerId = ownerId }) end,
+			duration,
 			mapData.Width * mapData.Height
 		)
-		if not decoded then warn("Invalid ownership presentation payload:", decodeError) return end
-	else
-		for _, index in fallbackIndices do
-			table.insert(transitions, {
-				index = index,
-				ownerId = territoryWorld:GetOwnerIdByIndex(index) or 0,
-			})
-		end
+		if not queued then warn("Invalid ownership presentation payload:", queueError) end
+		return
+	end
+	local transitions = {}
+	for _, index in fallbackIndices do
+		table.insert(transitions, {
+			index = index,
+			ownerId = territoryWorld:GetOwnerIdByIndex(index) or 0,
+		})
 	end
 	territoryPresentation:Queue(transitions, duration)
 end
@@ -981,8 +977,8 @@ local function ensureRenderer(): boolean
 			Width = mapData.Width,
 			Height = mapData.Height,
 			MaxPixelsPerFrame = 32768,
-			MaxRunsPerFrame = 64,
-			MaxRenderMilliseconds = 4.0,
+			MaxRunsPerFrame = 96,
+			MaxRenderMilliseconds = 3.5,
 		})
 	end)
 	if not callOk or rendererResult == nil then
@@ -1022,6 +1018,7 @@ local function ensureRenderer(): boolean
 	ownerVisuals:SetZoom(zoom)
 	gameScreen:SetAttribute("TerritoryTileCount", territoryRenderer:GetTileCount())
 	renderCurrentWorld()
+	updateCombatFrontVisuals()
 	return true
 end
 

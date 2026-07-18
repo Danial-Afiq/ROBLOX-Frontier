@@ -7,10 +7,11 @@ local function cloneConfig(base, overrides)
 end
 
 function Spec.Run()
-	local scripts = game.StarterPlayer.StarterPlayerScripts
+	local scripts = game.ServerScriptService:WaitForChild("OpenFrontServer")
 	local CombatManager = require(scripts.CombatManager)
 	local TerritorySimulation = require(scripts.TerritorySimulation)
 	local TerritoryWorld = require(scripts.TerritoryWorld)
+	local GameConfig = require(scripts.GameConfig)
 	local width, height = 14, 5
 	local mapData = {
 		Width = width,
@@ -107,6 +108,17 @@ function Spec.Run()
 	end
 
 	do
+		local _, _, _, manager = makeBattle()
+		assert(manager:StartOrReinforceWithTroops(1, 2, 5000), "budgeted combat starts")
+		local changed = manager:Step(1)
+		assert(#changed <= 1, "the global combat scheduler caps authoritative captures")
+		assert(manager:GetVisualRevision() > 0, "combat topology exposes a lightweight revision")
+		local pairs = manager:GetActivePairs()
+		assert(#pairs == 1 and pairs[1].attackerId == 1 and pairs[1].defenderId == 2,
+			"active combat replicates owner pairs instead of border-pixel arrays")
+	end
+
+	do
 		local _, _, pressured, manager = makeBattle()
 		local _, _, peaceful = makeBattle()
 		pressured:RemoveDefendingTroops(4000)
@@ -177,6 +189,30 @@ function Spec.Run()
 		local budgetA = managerA:_attackBudget(managerA._attacks[1], 10000)
 		local budgetB = managerB:_attackBudget(managerB._attacks[1], 10000)
 		assert(budgetB > budgetA, "a wider unique combat frontier increases attack throughput")
+	end
+
+	do
+		local _, _, _, manager = makeBattle()
+		assert(manager:StartOrReinforceWithTroops(1, 2, 5000), "ratio-pressure comparison starts")
+		local attack = manager._attacks[1]
+		attack.liveFrontier = 20
+		local randomState = attack.randomState
+		attack.troops = 26700
+		local evenBudget = manager:_attackBudget(attack, 26700)
+		attack.randomState = randomState
+		attack.troops = 995000
+		local dominantBudget = manager:_attackBudget(attack, 26700)
+		assert(dominantBudget >= evenBudget * 35,
+			"a 37x troop advantage retains nearly all of its proportional capture pressure")
+		local maximumVirtualFrontier = attack.liveFrontier + GameConfig.CombatFrontierRandomBonusMax
+			+ math.min(
+				math.max(0, attack.troops / 26700 - 1) * GameConfig.CombatOverwhelmingFrontierPerRatio,
+				GameConfig.CombatOverwhelmingFrontierMax
+			)
+		assert(dominantBudget <= GameConfig.CombatAttackBudgetMax
+			* maximumVirtualFrontier
+			* GameConfig.CombatFrontierBudgetMultiplier,
+			"proportional pressure remains bounded by the configured safety ceiling")
 	end
 
 	do

@@ -79,9 +79,10 @@ local function runScenario(TerritorySimulation, terrainType, prototype)
 end
 
 function Spec.Run()
-	local TerritorySimulation = require(game.StarterPlayer.StarterPlayerScripts.TerritorySimulation)
-	local TerritoryWorld = require(game.StarterPlayer.StarterPlayerScripts.TerritoryWorld)
-	local GameConfig = require(game.StarterPlayer.StarterPlayerScripts.GameConfig)
+	local serverScripts = game.ServerScriptService:WaitForChild("OpenFrontServer")
+	local TerritorySimulation = require(serverScripts.TerritorySimulation)
+	local TerritoryWorld = require(serverScripts.TerritoryWorld)
+	local GameConfig = require(serverScripts.GameConfig)
 	local base = TerritorySimulation.PrototypeConfig
 
 	do
@@ -154,6 +155,16 @@ function Spec.Run()
 		end
 		assertEqual(table.concat(orderA, ","), table.concat(orderB, ","), "same seed and clicks must be deterministic")
 		assertConnected(first, width, height)
+	end
+
+	do
+		local simulation = select(1, runScenario(TerritorySimulation, 1, base))
+		assert(simulation:StartOrReinforceAttack(0, 0), "budgeted expansion starts")
+		local beforeGrowth = simulation:GetAvailableTroops()
+		assertEqual(#simulation:Step(0), 0, "a zero scheduler slice claims no cells")
+		assert(simulation:GetAvailableTroops() >= beforeGrowth, "population still grows while waiting for a scheduler slice")
+		local claimed = simulation:Step(3)
+		assert(#claimed <= 3, "one owner cannot exceed its authoritative claim slice")
 	end
 
 	do

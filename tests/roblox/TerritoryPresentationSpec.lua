@@ -36,6 +36,19 @@ function Spec.Run()
 	presentation:Queue({ { index = 10, ownerId = 2 } }, 0.10)
 	presentation:Step(0.10)
 	assert(buffer.readu8(owners, 10) == 2, "a newer authoritative transition supersedes stale queued work")
+
+	local packed = buffer.create(10)
+	buffer.writeu32(packed, 0, 11)
+	buffer.writeu8(packed, 4, 3)
+	buffer.writeu32(packed, 5, 12)
+	buffer.writeu8(packed, 9, 4)
+	local packedOk, packedError = presentation:QueueEncodedTransitions(packed, 0.05, 20)
+	assert(packedOk, packedError)
+	presentation:Step(0.05)
+	assert(buffer.readu8(owners, 11) == 3 and buffer.readu8(owners, 12) == 4,
+		"packed transitions reveal without per-cell input tables")
+	assert(not presentation:QueueEncodedTransitions(buffer.create(1), 0.1, 20),
+		"malformed packed transitions are rejected")
 	assert(#revealFrames >= 2, "reveals are delivered in render-sized groups")
 
 	print("TerritoryPresentation specs passed")
